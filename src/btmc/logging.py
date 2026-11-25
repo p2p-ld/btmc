@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import MutableMapping
 from logging.handlers import RotatingFileHandler
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 from btmc.config import Config
 
@@ -15,29 +16,73 @@ LOG_FILE = "btmc.log"
 """The log file's name, in :attr:`.Config.log_dir`"""
 
 
-def init_logger(name: str, config: Config, console: Console | None = None) -> logging.Logger:
+class BtmcLogger(logging.LoggerAdapter[logging.Logger]):
+    """
+    The logger of one of btmc's objects, from :func:`.init_logger`, which starts every message
+    with which one it is, like ``[10.0.0.1:6881] closed: idle``, if it's given an identifier.
+
+    A lot of the names of objects can't be used as logger names,
+    and we also don't want to create a zillion logger objects for every peer.
+    But also, if we don't have the peer address then the log message is useless,
+    and we don't want to have to worry about remember including it every time.
+
+    Also, we want to be able to nest our loggers underneath a different handler,
+    so we don't want to set the identifier on the handler.
+
+    So, the adapter is the best fit for that,
+    (that's exactly what they're for)
+
+    Args:
+        logger: the logger for that part of btmc
+        identifier: which object it is, like a torrent's name or a peer's address
+    """
+
+    def __init__(self, logger: logging.Logger, identifier: str | None = None):
+        super().__init__(logger)
+        self.identifier = identifier
+
+    def process(
+        self, msg: Any, kwargs: MutableMapping[str, Any]
+    ) -> tuple[Any, MutableMapping[str, Any]]:
+        if self.identifier is None:
+            return msg, kwargs
+        return f"[{self.identifier}] {msg}", kwargs
+
+
+class Logged(Protocol):
+    """Something with a logger of its own, from :func:`.init_logger`"""
+
+    _log: BtmcLogger
+
+
+def init_logger(
+    name: str, config: Config, identifier: str | None = None, console: Console | None = None
+) -> BtmcLogger:
     """
     The logger for a part of btmc, like ``"protocol.swarm"``.
 
-    Without a :attr:`.Config.log_root`, it's ``btmc.protocol.swarm``. The first call
+    Without a :attr:`.Config.log_root`, it logs to ``btmc.protocol.swarm``. The first call
     sets up the ``btmc`` logger with the config's logging settings: to stderr, and to a
     rotating file in :attr:`.Config.log_dir`, each at its own level. Later calls leave it be.
 
-    With a log root, like ``"sciop"``, it's ``sciop.btmc.protocol.swarm``,
+    With a log root, like ``"sciop"``, it logs to ``sciop.btmc.protocol.swarm``,
     and nothing is set up, so its logs go wherever that application's do.
 
     Args:
         name: the part of btmc, named like its module
         config: the logging settings
+        identifier: which object is logging, like a torrent's name or a peer's address,
+            put in front of each message. Not part of the logger's name, since loggers
+            are kept forever, and names like addresses would make one for every peer.
         console: the rich console to log to stderr through, like one showing progress bars,
             so logs are printed above them
     """
     if config.log_root is not None:
-        return logging.getLogger(f"{config.log_root}.btmc.{name}")
+        return BtmcLogger(logging.getLogger(f"{config.log_root}.btmc.{name}"), identifier)
     root = logging.getLogger("btmc")
     if not root.handlers:
         _add_handlers(root, config, console)
-    return logging.getLogger(f"btmc.{name}")
+    return BtmcLogger(logging.getLogger(f"btmc.{name}"), identifier)
 
 
 def _add_handlers(root: logging.Logger, config: Config, console: Console | None) -> None:
