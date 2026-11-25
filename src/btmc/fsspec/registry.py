@@ -1,16 +1,15 @@
 """Finding .torrent files by info hash"""
 
-import logging
 import threading
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from torrent_models import LoadLimits, Torrent
+from torrent_models import Torrent
 
+from btmc.config import Config
+from btmc.logging import init_logger
 from btmc.utils import info_hashes, wire_hash
-
-log = logging.getLogger(__name__)
 
 
 class TorrentRegistry:
@@ -27,17 +26,19 @@ class TorrentRegistry:
     Args:
         dirs: directories to look for .torrent files in, recursively
         files: torrents, or .torrent files, to add now
-        limits: limits on the .torrent files it reads. By default there are none.
+        config: settings, including :attr:`.Config.torrent_limits` on the .torrent files it reads
     """
 
     def __init__(
         self,
         dirs: Sequence[Path | str] = (),
         files: Sequence[Torrent[Any] | Path | str] = (),
-        limits: LoadLimits | None = None,
+        config: Config | None = None,
     ):
+        config = Config() if config is None else config
         self.dirs = [Path(d) for d in dirs]
-        self._limits = LoadLimits() if limits is None else limits
+        self._limits = config.torrent_limits
+        self._log = init_logger("fsspec.registry", config)
         self._torrents: dict[bytes, Torrent[Any]] = {}
         """info hash, see :func:`.wire_hash` -> torrent"""
         self._by_path: dict[Path, Torrent[Any] | None] = {}
@@ -94,5 +95,5 @@ class TorrentRegistry:
         try:
             self.add(path)
         except Exception as e:
-            log.warning("couldn't read %s: %r", path, e)
+            self._log.warning("couldn't read %s: %r", path, e)
             self._by_path[path] = None

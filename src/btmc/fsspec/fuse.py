@@ -8,7 +8,6 @@ Importing this module raises :class:`OSError` if there's no FUSE library.
 
 import errno
 import itertools
-import logging
 import os
 import plistlib
 import stat
@@ -22,8 +21,7 @@ import mfusepy
 from fsspec.asyn import sync
 
 from btmc.fsspec.filesystem import AsyncTorrentFile, FetchMode, NodeKind, TorrentFileSystem
-
-log = logging.getLogger(__name__)
+from btmc.logging import init_logger
 
 FINDER_TAGS = "com.apple.metadata:_kMDItemUserTags"
 """The extended attribute macOS Finder reads a file's tags from"""
@@ -69,6 +67,7 @@ class _Operations(mfusepy.Operations):
         self._fs = fs
         self._root = root
         self._fetch = fetch
+        self._log = init_logger("fsspec.fuse", fs.config)
         self._files: dict[FileHandle, AsyncTorrentFile] = {}
         self._file_ids = itertools.count(1)
         self._mounted_at = time.time_ns()
@@ -132,5 +131,5 @@ class _Operations(mfusepy.Operations):
         except OSError as e:
             raise mfusepy.FuseOSError(_ERRNOS.get(type(e), e.errno or errno.EIO)) from e
         except Exception as e:
-            log.exception("%s%s failed", fn.__name__, args)
+            self._log.exception("%s%s failed", fn.__name__, args)
             raise mfusepy.FuseOSError(errno.EIO) from e
