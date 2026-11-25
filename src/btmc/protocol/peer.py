@@ -125,7 +125,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         self.info_hash = info_hash
         self.shared = shared
         self.config = shared.config
-        self._log = init_logger("protocol.peer", self.config)
+        self._log = init_logger("protocol.peer", self.config, str(addr))
         super().__init__(PeerEvent)
         self.remote_peer_id: bytes | None = None
         """Set once the peer's handshake arrives"""
@@ -168,8 +168,9 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection)
         try:
             peer._receive_handshake(handshake, now)
-        except PeerError as e:
-            peer.close(CloseReason.PROTOCOL_ERROR, e)
+        except PeerError:
+            peer._log.exception("Error establishing handshake")
+            peer.close(CloseReason.PROTOCOL_ERROR)
             raise
         return peer
 
@@ -225,9 +226,10 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                         tg.start_soon(self._timeout_loop)
                         await self._receive_loop(connection)
                         tg.cancel_scope.cancel()
-        except PEER_ERRORS as e:
+        except PEER_ERRORS:
             # the loops handle their own errors, so this is from connecting
-            self.close(CloseReason.CONNECT_FAILED, e)
+            self._log.exception("Error establishing connection")
+            self.close(CloseReason.CONNECT_FAILED)
         except anyio.get_cancelled_exc_class():
             self.close(CloseReason.STOPPING)
             raise
@@ -289,8 +291,9 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
                 await connection.send(data + self._take_queued())
-        except PEER_ERRORS as e:
-            self.close(CloseReason.CONNECTION_LOST, e)
+        except PEER_ERRORS:
+            self._log.exception("Exception in send loop")
+            self.close(CloseReason.CONNECTION_LOST)
         finally:
             # the receive loop is waiting for bytes, and won't see the connection closing
             done.cancel()
@@ -380,7 +383,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             reason: why
         """
         if not self.closed:
-            self._log.debug("%s closed: %s %r", self, reason)
+            self._log.debug("closed: %s", reason)
             self.close_reason = reason
             self._outgoing.close()
             self._outgoing_reader.close()
