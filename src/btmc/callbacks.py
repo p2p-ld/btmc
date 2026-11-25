@@ -1,6 +1,7 @@
 """Telling whoever's listening that something happened"""
 
 from collections.abc import Callable, Hashable, Iterable
+from typing import TypeAliasType, get_args
 
 from btmc.logging import Logged
 
@@ -19,11 +20,15 @@ class CallbackMixin[E: Hashable, **P](Logged):
     and can't break whatever fired it.
 
     Args:
-        events: everything that can happen
+        events: everything that can happen: an :class:`~enum.Enum`,
+            or a ``type`` alias of a ``Literal``, like ``SwarmEvent``
     """
 
-    def __init__(self, events: Iterable[E]) -> None:
-        self._callbacks: dict[E, list[Callable[P, None]]] = {event: [] for event in events}
+    def __init__(self, events: TypeAliasType | Iterable[E]) -> None:
+        members: Iterable[E] = (
+            get_args(events.__value__) if isinstance(events, TypeAliasType) else events
+        )
+        self._callbacks: dict[E, list[Callable[P, None]]] = {event: [] for event in members}
 
     def add_callback(self, event: E, callback: Callable[P, None]) -> None:
         """Call ``callback`` whenever ``event`` happens"""
