@@ -245,6 +245,8 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     async def _run_torrent(self, t: TorrentState) -> None:
         try:
             await t.run()
+        except Exception:
+            self._log.exception("%s stopped, because something went wrong", t.name)
         finally:
             self._forget(t)
 
@@ -291,7 +293,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     async def _serve(self, listener: Listener[SocketStream], tg: TaskGroup) -> None:
         """
         Take incoming connections until the client stops.
-        anyio stops taking them on any error, even one from a single connection,
+        anyio stops taking them on any _error, even one from a single connection,
         like it being reset as soon as it's made,
         so because a single connection shouldn't crash the whole listener, we retry
         """
@@ -299,7 +301,9 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             try:
                 await listener.serve(self._incoming, tg)
             except* OSError as errors:
-                resource_error = errors.subgroup(lambda e: getattr(e, "errno", None) in _RESOURCE_ERRORS)
+                resource_error = errors.subgroup(
+                    lambda e: getattr(e, "errno", None) in _RESOURCE_ERRORS
+                )
                 level = logging.WARNING if resource_error else logging.DEBUG
                 self._log.log(level, "couldn't accept a connection: %r", errors.exceptions)
                 if resource_error:

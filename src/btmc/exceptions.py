@@ -12,9 +12,21 @@ class TorrentError(BtmcError):
 
 class TorrentStopped(TorrentError):
     """
-    The torrent stopped before the pieces being waited for arrived.
-    If it stopped because something went wrong, that's the ``__cause__``.
+    The torrent was stopped before the pieces being waited for arrived,
+    with :meth:`.TorrentState.stop`, by being removed, or by its client stopping
     """
+
+
+class TorrentErrored(TorrentError):
+    """
+    Something went wrong with the torrent, which is the ``__cause__``.
+    Usually it stopped, :attr:`.TorrentStatus.ERRORED`, which :meth:`.TorrentState.run` raises,
+    and so does any fetch that was waiting on it.
+    """
+
+
+class PieceMissing(TorrentError, LookupError):
+    """A piece being waited for wasn't there when the wait ended, see :meth:`.PiecePicker.wait`"""
 
 
 class SwarmError(BtmcError):
