@@ -1,14 +1,13 @@
 """The ``btmc`` command, which every other command is under"""
 
-import logging
-
 import click
 from rich.console import Console
-from rich.logging import RichHandler
 
 from btmc.cli.fetch import fetch
 from btmc.cli.mount import mount
 from btmc.cli.zip import zip_
+from btmc.config import Config, LogLevel
+from btmc.logging import init_logger
 
 
 @click.group("btmc")
@@ -16,7 +15,7 @@ from btmc.cli.zip import zip_
     "-v",
     "--verbose",
     count=True,
-    help="Log more: -v for HTTP tracker requests and the like, -vv for announce results and peers",
+    help="Log more: -v for tracker announces and the like, -vv for peers",
 )
 @click.pass_context
 def main(ctx: click.Context, verbose: int) -> None:
@@ -27,12 +26,10 @@ def main(ctx: click.Context, verbose: int) -> None:
     """
     # progress, logs and status go to stderr, so what commands print to stdout can be piped
     console = Console(stderr=True)
-    levels = [logging.WARNING, logging.INFO, logging.DEBUG]
-    logging.basicConfig(
-        level=levels[min(verbose, len(levels) - 1)],
-        format="%(message)s",
-        handlers=[RichHandler(console=console, show_path=False)],
-    )
+    levels = [LogLevel.WARNING, LogLevel.INFO, LogLevel.DEBUG]
+    config = Config.from_toml(log_level_stderr=levels[min(verbose, len(levels) - 1)])
+    # sets up btmc's logging first, through the console the progress bars are drawn on
+    init_logger("cli", config, console=console)
     ctx.obj = console
 
 
