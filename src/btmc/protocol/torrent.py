@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import math
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,9 @@ import anyio
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
+from btmc.callbacks import CallbackMixin
+from btmc.exceptions import PieceMissing, TorrentErrored, TorrentStopped
+from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.picker import PiecePicker, PieceState
 from btmc.protocol.shared import BanReason, Shared
@@ -23,10 +26,33 @@ from btmc.storage import PieceStore
 from btmc.types import Addr, AnyAddr, Block, BlockOffset, PieceIndex
 from btmc.utils import torrent_name
 
-log = logging.getLogger(__name__)
+
+class TorrentStatus(Enum):
+    """
+    What a torrent is doing.
+
+    (the naming sort of sucks here, having both torrent status and state,
+    but also we want to separate the notion of the torrent itself,
+    which is :class:`torrent_models.Torrent` ,
+    and its state within the client)
+    """
+
+    CHECKING = "checking"
+    """Checking the data already on disk, since there's no resume file"""
+    RUNNING = "running"
+    """Fetching whatever is wanted"""
+    STOPPING = "stopping"
+    """
+    Stopping, with :meth:`.TorrentState.stop` or by its client stopping: connections are closed,
+    whoever was waiting for pieces has been told, and trackers are being told
+    """
+    STOPPED = "stopped"
+    """Not running: not started yet, or stopped with :meth:`.TorrentState.stop` or by its client"""
+    ERRORED = "errored"
+    """Stopped because something went wrong, which is in :attr:`.TorrentState._error`"""
 
 
-class TorrentState:
+class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
     """
     One torrent being fetched.
 
@@ -40,6 +66,12 @@ class TorrentState:
     one for each directory the torrent is fetched into.
     If there's no resume file, whatever is already on disk, like files from another client,
     is checked before anything is fetched.
+
+    Whatever goes wrong while it runs, like a disk that's full, stops it:
+    its :attr:`.status` becomes :attr:`.TorrentStatus.ERRORED`, and :meth:`.run`, and whoever is
+    waiting for pieces, raise a :class:`.TorrentErrored` saying what went wrong.
+    Callbacks added for a status with :meth:`.add_callback` are called with the torrent
+    when it enters that status.
 
     Args:
         torrent: the torrent
@@ -63,6 +95,8 @@ class TorrentState:
         self.n_pieces = self.layout.n_pieces
         self.name = torrent_name(torrent)
         self.shared = shared
+        self._log = init_logger("protocol.torrent", shared.config)
+        super().__init__(TorrentStatus)
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         resume_path = shared.config.state_dir / "resume" / self.name / f"{root_key}.have"
         self.store = PieceStore(root, self.n_pieces, resume_path)
@@ -73,13 +107,12 @@ class TorrentState:
         self._have_lock = anyio.Lock()
         """Held while saving that we have a piece, see :meth:`._check`"""
 
-        have = self.store.load_have()
-        self._disk_check = anyio.CancelScope() if have is None else None
-        """
-        The check of what's on disk, when there's no resume file,
-        so :meth:`.stop` can cut it short
-        """
-        self.picker = PiecePicker(self.layout, shared.config.max_pieces_checking, have)
+        self.status = TorrentStatus.STOPPED
+        self._error: Exception | None = None
+        """The exception that made us :attr:`.TorrentStatus.ERRORED`"""
+        self._run_scope = anyio.CancelScope()
+        self._stopped = anyio.Event()
+        self.picker = PiecePicker(self.layout, shared.config, self.store.load_have())
         self.picker.add_callback(PieceState.CHECKING, self._queue_check)
         self.swarm = Swarm(torrent, self.picker, shared, trackers=trackers, known_peers=known_peers)
         self.swarm.add_callback("block", self._block_arrived)
@@ -109,9 +142,21 @@ class TorrentState:
         Fetch pieces, or all of them by default, returning once they're all checked and written.
         Raises TimeoutError if they aren't within ``timeout`` seconds.
         A caller that stops waiting, or times out, doesn't stop them being fetched.
+        If the torrent stops first, raises :class:`.TorrentStopped` if it was stopped,
+        and :class:`.TorrentErrored` if something went wrong.
         """
-        with anyio.fail_after(timeout):
-            await self.picker.wait(pieces if pieces is not None else range(self.n_pieces))
+        try:
+            with anyio.fail_after(timeout):
+                await self.picker.wait(pieces if pieces is not None else range(self.n_pieces))
+        except PieceMissing as e:
+            # run() sets the status before it closes the picker
+            if self.status in (TorrentStatus.STOPPING, TorrentStatus.STOPPED):
+                raise TorrentStopped(f"{self.name} was stopped before the pieces arrived") from None
+            if self.status is TorrentStatus.ERRORED:
+                raise TorrentErrored(
+                    f"something went wrong with {self.name}: {self._error!r}"
+                ) from self._error
+            raise TorrentErrored(f"something went wrong with {self.name}: {e!r}") from e
 
     async def read(self, path: str, start: int, end: int) -> bytes:
         """Bytes [start, end) of a file in the torrent, fetching whatever pieces hold them"""
@@ -134,26 +179,52 @@ class TorrentState:
     # ---- running ----
 
     async def run(self) -> None:
-        """Check what's on disk if there's no resume file, then fetch what's wanted until stopped"""
+        """
+        Check what's on disk if there's no resume file, then fetch what's wanted until stopped.
+        """
         try:
-            if self._disk_check is not None:
-                with self._disk_check:
+            with self._run_scope:
+                # FIXME: lazy checking - this should be smarter, recheck when we need to
+                # this formulation is a little awkward and unclearly written but works for now.
+                # clean up in a general checking refactor
+                if self.store.load_have() is None:
+                    self.status = TorrentStatus.CHECKING
+                    self._call(TorrentStatus.CHECKING, self)
                     await self._check_disk()
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(self._check_loop)
-                await self.swarm.run()
-                tg.cancel_scope.cancel()
+                self.status = TorrentStatus.RUNNING
+                self._call(TorrentStatus.RUNNING, self)
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(self._check_loop)
+                    await self.swarm.run()
+        except Exception as e:
+            self._error = e
         finally:
+            self.status = TorrentStatus.STOPPING if self._error is None else TorrentStatus.ERRORED
+            self._call(self.status, self)
+
             self.picker.close()
             self._to_check.close()
             self._checks.close()
+            await self.swarm.announce_all_stopped()
+
+            if self.status is TorrentStatus.STOPPING:
+                self.status = TorrentStatus.STOPPED
+                self._call(TorrentStatus.STOPPED, self)
+            self._stopped.set()
+
+        if self._error is not None:
+            raise TorrentErrored(
+                f"something went wrong with {self.name}: {self._error!r}"
+            ) from self._error
 
     async def stop(self) -> None:
-        """Stop fetching, and fail anything still waiting"""
-        self.picker.close()
-        if self._disk_check is not None:
-            self._disk_check.cancel()
-        await self.swarm.stop()
+        """
+        Stop, and return once it has, see :meth:`.run`.
+        Does nothing if it's stopped already.
+        """
+        self._run_scope.cancel()
+        await self._stopped.wait()
+        self._stopped = anyio.Event()
 
     def accept_connection(
         self, connection: BufferedByteStream, addr: Addr, handshake: Handshake
@@ -171,13 +242,13 @@ class TorrentState:
         """
         paths = [f.download_path for f in self.torrent.files]
         if await anyio.to_thread.run_sync(self.store.any_exist, paths):
-            log.info("no resume file for %s, checking the data already on disk", self.name)
+            self._log.info("no resume file for %s, checking the data already on disk", self.name)
             for index in range(self.n_pieces):
                 if await anyio.to_thread.run_sync(
                     self._on_disk, index, limiter=self.shared.hashing
                 ):
                     self.picker.found([index])
-            log.info("found %d of %d pieces on disk", self.picker.have.count(), self.n_pieces)
+            self._log.info("found %d of %d pieces on disk", self.picker.have.count(), self.n_pieces)
         await anyio.to_thread.run_sync(self.store.create_resume, self.have)
 
     def _on_disk(self, index: PieceIndex) -> bool:
@@ -229,7 +300,7 @@ class TorrentState:
             self.picker.passed(piece.index)
         else:
             self.hash_failures += 1
-            log.warning("piece %d failed its hash check, from %s", piece.index, piece.senders)
+            self._log.warning("piece %d failed its hash check, from %s", piece.index, piece.senders)
             self.picker.failed(piece.index)
 
 
