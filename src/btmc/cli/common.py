@@ -9,6 +9,7 @@ import click
 from torrent_models import Torrent
 
 from btmc.config import Config
+from btmc.exceptions import TorrentError
 from btmc.protocol.client import Client
 from btmc.protocol.torrent import TorrentState
 from btmc.types import AnyAddr, parse_addr
@@ -77,7 +78,10 @@ async def running_client(
     """A running client, with the torrent added, from :func:`.torrent_options`"""
     async with Client(config=client_config(listen)) as client:
         t = client.add(torrent, dest, known_peers=peer, trackers=[] if no_trackers else None)
-        yield client, t
+        try:
+            yield client, t
+        except TorrentError as e:
+            raise click.ClickException(str(e)) from e
 
 
 def client_config(listen: int | None) -> Config:
