@@ -95,7 +95,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         self.n_pieces = self.layout.n_pieces
         self.name = torrent_name(torrent)
         self.shared = shared
-        self._log = init_logger("protocol.torrent", shared.config)
+        self._log = init_logger("protocol.torrent", shared.config, self.name)
         super().__init__(TorrentStatus)
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         resume_path = shared.config.state_dir / "resume" / self.name / f"{root_key}.have"
@@ -242,7 +242,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         """
         paths = [f.download_path for f in self.torrent.files]
         if await anyio.to_thread.run_sync(self.store.any_exist, paths):
-            self._log.info("no resume file for %s, checking the data already on disk", self.name)
+            self._log.info("no resume file, checking the data already on disk")
             for index in range(self.n_pieces):
                 if await anyio.to_thread.run_sync(
                     self._on_disk, index, limiter=self.shared.hashing
