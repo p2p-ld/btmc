@@ -3,13 +3,15 @@
 import math
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Literal, Self, TypedDict, overload
+from typing import TYPE_CHECKING, Literal, Self, overload
 
 import anyio
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models.types.v2 import BLOCK_SIZE
 
+from btmc.callbacks import CallbackMixin
 from btmc.exceptions import MalformedMessage, PeerError
+from btmc.logging import init_logger
 from btmc.protocol.messages import (
     Bitfield,
     BitfieldMessage,
@@ -83,14 +85,7 @@ type ReleasedCallback = Callable[[Peer, list[Block]], None]
 type ConnectionCallback = Callable[[Peer], None]
 
 
-class _Callbacks(TypedDict):
-    message: list[MessageCallback]
-    released: list[ReleasedCallback]
-    connected: list[ConnectionCallback]
-    disconnected: list[ConnectionCallback]
-
-
-class Peer:
+class Peer(CallbackMixin[PeerEvent, ...]):
     """
     Our end of a connection to a peer.
 
@@ -130,6 +125,8 @@ class Peer:
         self.info_hash = info_hash
         self.shared = shared
         self.config = shared.config
+        self._log = init_logger("protocol.peer", self.config)
+        super().__init__(PeerEvent)
         self.remote_peer_id: bytes | None = None
         """Set once the peer's handshake arrives"""
         self.connected_at: float | None = None
@@ -143,8 +140,6 @@ class Peer:
         """Bytes of blocks received"""
         self.close_reason: CloseReason | None = None
         """Set when the connection should end, or has ended"""
-        self.close_error: Exception | None = None
-        """What went wrong, if the connection ended because of an error"""
         self.received_at = now
         """When the peer last sent anything, or when we started connecting"""
         self._progress_at = now
@@ -155,12 +150,6 @@ class Peer:
         self._outgoing, self._outgoing_reader = anyio.create_memory_object_stream[bytes](math.inf)
         """Encoded messages waiting to be sent. Closed when the connection should close."""
         self._outgoing.send_nowait(Handshake(info_hash, shared.peer_id).encode())
-        self._callbacks: _Callbacks = {
-            "message": [],
-            "released": [],
-            "connected": [],
-            "disconnected": [],
-        }
 
     @classmethod
     def from_incoming(
@@ -196,25 +185,20 @@ class Peer:
         """Whether the connection ending counts against the peer when retrying it"""
         return self.close_reason is not None and self.close_reason.penalize
 
-    @overload
-    def add_callback(self, event: Literal["message"], callback: MessageCallback) -> None: ...
+    if TYPE_CHECKING:
 
-    @overload
-    def add_callback(self, event: Literal["released"], callback: ReleasedCallback) -> None: ...
+        @overload  # type: ignore[override]
+        def add_callback(self, event: Literal["message"], callback: MessageCallback) -> None: ...
 
-    @overload
-    def add_callback(
-        self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-    ) -> None: ...
+        @overload
+        def add_callback(self, event: Literal["released"], callback: ReleasedCallback) -> None: ...
 
-    def add_callback(
-        self, event: PeerEvent, callback: MessageCallback | ReleasedCallback | ConnectionCallback
-    ) -> None:
-        """Call ``callback`` whenever ``event`` happens"""
-        if event not in self._callbacks:
-            raise ValueError(f"no such event: {event}")
-        # the overloads make sure the callback is the right kind for the event
-        self._callbacks[event].append(callback)  # type: ignore[arg-type]
+        @overload
+        def add_callback(
+            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
+        ) -> None: ...
+
+        def add_callback(self, event: PeerEvent, callback: Callable[..., None]) -> None: ...
 
     # ---- the connection ----
 
@@ -255,8 +239,7 @@ class Peer:
                     await anyio.aclose_forcefully(connection)
             finally:
                 if self.connected_at is not None:
-                    for callback in self._callbacks["disconnected"]:
-                        callback(self)
+                    self._call("disconnected", self)
 
     async def _receive_loop(self, connection: BufferedByteStream) -> None:
         try:
@@ -264,8 +247,7 @@ class Peer:
                 handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
                 self._receive_handshake(handshake, anyio.current_time())
             self.connected_at = anyio.current_time()
-            for callback in self._callbacks["connected"]:
-                callback(self)
+            self._call("connected", self)
             while not self.closed:
                 length = int.from_bytes(await connection.receive_exactly(4))
                 if length:
@@ -287,14 +269,16 @@ class Peer:
                     received = KeepAlive()
                 msg = self._receive(received, anyio.current_time())
                 if msg is not None:
-                    for message_callback in self._callbacks["message"]:
-                        message_callback(self, msg)
+                    self._call("message", self, msg)
         except MalformedMessage as e:
-            self.close(CloseReason.MALFORMED_MESSAGE, e)
-        except PeerError as e:
-            self.close(CloseReason.PROTOCOL_ERROR, e)
-        except PEER_ERRORS as e:
-            self.close(CloseReason.CONNECTION_LOST, e)
+            self._log.exception("Malformed message")
+            self.close(CloseReason.MALFORMED_MESSAGE)
+        except PeerError:
+            self._log.exception("Peer Error!")
+            self.close(CloseReason.PROTOCOL_ERROR)
+        except PEER_ERRORS:
+            self._log.exception("Connection Lost!")
+            self.close(CloseReason.CONNECTION_LOST)
 
     async def _send_loop(self, connection: BufferedByteStream, done: anyio.CancelScope) -> None:
         try:
@@ -386,7 +370,7 @@ class Peer:
         if interested != self.interested:
             self.send(Interested() if interested else NotInterested())
 
-    def close(self, reason: CloseReason, error: Exception | None = None) -> None:
+    def close(self, reason: CloseReason) -> None:
         """
         End the connection, and stop :meth:`.run` wherever it's got to:
         waiting for a place in the connection limit, connecting, or connected.
@@ -394,11 +378,10 @@ class Peer:
 
         Args:
             reason: why
-            error: what went wrong, if it was an error
         """
         if not self.closed:
+            self._log.debug("%s closed: %s %r", self, reason)
             self.close_reason = reason
-            self.close_error = error
             self._outgoing.close()
             self._outgoing_reader.close()
             self._release_requests()
@@ -426,5 +409,4 @@ class Peer:
             return
         released = sorted(self.requests)
         self.requests.clear()
-        for callback in self._callbacks["released"]:
-            callback(self, released)
+        self._call("released", self, released)
