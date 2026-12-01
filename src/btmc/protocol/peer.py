@@ -2,11 +2,12 @@
 
 import math
 from collections.abc import Callable
-from enum import StrEnum
+from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Literal, Self, overload
 
 import anyio
 from anyio.streams.buffered import BufferedByteStream
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from torrent_models.types.v2 import BLOCK_SIZE
 
 from btmc.callbacks import CallbackMixin
@@ -67,6 +68,22 @@ class CloseReason(StrEnum):
         return self is CloseReason.MALFORMED_MESSAGE
 
 
+class PeerStatus(Enum):
+    """What a connection to a peer is doing"""
+
+    CONNECTING = "connecting"
+    """
+    Running, but not connected yet: waiting for a place in the connection limit,
+    connecting, or waiting for the peer's handshake
+    """
+    CONNECTED = "connected"
+    """Both handshakes are done, so messages go back and forth"""
+    STOPPING = "stopping"
+    """Closing the connection, and :attr:`.Peer.close_reason` says why"""
+    STOPPED = "stopped"
+    """Not running: not started yet, or closed"""
+
+
 type PeerEvent = Literal["message", "released", "connected", "disconnected"]
 """
 What callbacks can be added for, see :meth:`.Peer.add_callback`
@@ -93,7 +110,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
     Messages that arrive go to the callbacks added with :meth:`.add_callback`, except the ones
     that change nothing: keepalives, haves for pieces we knew the peer had,
     and blocks we didn't ask for. So do the requests it won't answer any more,
-    when it chokes us or the connection closes. :meth:`.send` queues a message,
+    when it chokes us or the connection closes. :meth:`.send` queues a message once it's running,
     and :meth:`.close` ends the connection, from anywhere.
     A message whose length is wrong for its kind closes the connection before its body is read.
     Messages of extensions we don't speak are skipped, as if they never came.
@@ -127,6 +144,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         self.config = shared.config
         self._log = init_logger("protocol.peer", self.config, str(addr))
         super().__init__(PeerEvent)
+        self.status = PeerStatus.STOPPED
         self.remote_peer_id: bytes | None = None
         """Set once the peer's handshake arrives"""
         self.connected_at: float | None = None
@@ -147,9 +165,8 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         self._connection = connection
         self._run_scope: anyio.CancelScope | None = None
         """Set once :meth:`.run` starts, so :meth:`.close` can stop it wherever it's got to"""
-        self._outgoing, self._outgoing_reader = anyio.create_memory_object_stream[bytes](math.inf)
-        """Encoded messages waiting to be sent. Closed when the connection should close."""
-        self._outgoing.send_nowait(Handshake(info_hash, shared.peer_id).encode())
+        self._outgoing: MemoryObjectSendStream[bytes] | None = None
+        """Encoded messages waiting to be sent. Made by :meth:`.run`, and closed when it ends."""
 
     @classmethod
     def from_incoming(
@@ -215,17 +232,23 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             with anyio.CancelScope() as self._run_scope:
                 if self.closed:
                     return
-                async with self.shared.connections:
-                    if connection is None:
-                        with anyio.fail_after(self.config.connect_timeout):
-                            connection = BufferedByteStream(
-                                await anyio.connect_tcp(str(self.addr.ip), self.addr.port)
-                            )
-                    async with anyio.create_task_group() as tg:
-                        tg.start_soon(self._send_loop, connection, tg.cancel_scope)
-                        tg.start_soon(self._timeout_loop)
-                        await self._receive_loop(connection)
-                        tg.cancel_scope.cancel()
+                self.status = PeerStatus.CONNECTING
+                self._outgoing, outgoing = anyio.create_memory_object_stream[bytes](math.inf)
+                with self._outgoing, outgoing:
+                    self._outgoing.send_nowait(
+                        Handshake(self.info_hash, self.shared.peer_id).encode()
+                    )
+                    async with self.shared.connections:
+                        if connection is None:
+                            with anyio.fail_after(self.config.connect_timeout):
+                                connection = BufferedByteStream(
+                                    await anyio.connect_tcp(str(self.addr.ip), self.addr.port)
+                                )
+                        async with anyio.create_task_group() as tg:
+                            tg.start_soon(self._send_loop, connection, outgoing, tg.cancel_scope)
+                            tg.start_soon(self._timeout_loop)
+                            await self._receive_loop(connection)
+                            tg.cancel_scope.cancel()
         except PEER_ERRORS:
             # the loops handle their own errors, so this is from connecting
             self._log.exception("Error establishing connection")
@@ -234,12 +257,14 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             self.close(CloseReason.STOPPING)
             raise
         finally:
+            self.status = PeerStatus.STOPPING
             self.close(CloseReason.CONNECTION_LOST)
             try:
                 # last, because awaiting raises again if we're being cancelled
                 if connection is not None:
                     await anyio.aclose_forcefully(connection)
             finally:
+                self.status = PeerStatus.STOPPED
                 if self.connected_at is not None:
                     self._call("disconnected", self)
 
@@ -249,6 +274,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
                 self._receive_handshake(handshake, anyio.current_time())
             self.connected_at = anyio.current_time()
+            self.status = PeerStatus.CONNECTED
             self._call("connected", self)
             while not self.closed:
                 length = int.from_bytes(await connection.receive_exactly(4))
@@ -272,7 +298,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 msg = self._receive(received, anyio.current_time())
                 if msg is not None:
                     self._call("message", self, msg)
-        except MalformedMessage as e:
+        except MalformedMessage:
             self._log.exception("Malformed message")
             self.close(CloseReason.MALFORMED_MESSAGE)
         except PeerError:
@@ -282,15 +308,20 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             self._log.exception("Connection Lost!")
             self.close(CloseReason.CONNECTION_LOST)
 
-    async def _send_loop(self, connection: BufferedByteStream, done: anyio.CancelScope) -> None:
+    async def _send_loop(
+        self,
+        connection: BufferedByteStream,
+        outgoing: MemoryObjectReceiveStream[bytes],
+        done: anyio.CancelScope,
+    ) -> None:
         try:
             while not self.closed:
                 data = KeepAlive().encode()
                 with anyio.move_on_after(self.config.keepalive_interval):
-                    data = await self._outgoing_reader.receive()
+                    data = await outgoing.receive()
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
-                await connection.send(data + self._take_queued())
+                await connection.send(data + self._take_queued(outgoing))
         except PEER_ERRORS:
             self._log.exception("Exception in send loop")
             self.close(CloseReason.CONNECTION_LOST)
@@ -303,13 +334,14 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             await anyio.sleep(self.config.timeout_check_interval)
             self._check_timeouts(anyio.current_time())
 
-    def _take_queued(self) -> bytes:
+    @staticmethod
+    def _take_queued(outgoing: MemoryObjectReceiveStream[bytes]) -> bytes:
         """Take everything queued to send, without waiting"""
         chunks = []
         while True:
             try:
-                chunks.append(self._outgoing_reader.receive_nowait())
-            except (anyio.WouldBlock, anyio.EndOfStream, anyio.ClosedResourceError):
+                chunks.append(outgoing.receive_nowait())
+            except anyio.WouldBlock:
                 return b"".join(chunks)
 
     # ---- protocol ----
@@ -356,6 +388,8 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         return msg
 
     def send(self, msg: PeerMessage) -> None:
+        if self._outgoing is None:
+            raise RuntimeError(f"{self} can't send before it runs")
         match msg:
             case Interested():
                 self.interested = True
@@ -377,7 +411,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         """
         End the connection, and stop :meth:`.run` wherever it's got to:
         waiting for a place in the connection limit, connecting, or connected.
-        Only the first reason given counts.
+        Only the first reason given counts. Never raises.
 
         Args:
             reason: why
@@ -385,8 +419,6 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         if not self.closed:
             self._log.debug("closed: %s", reason)
             self.close_reason = reason
-            self._outgoing.close()
-            self._outgoing_reader.close()
             self._release_requests()
             if self._run_scope is not None:
                 self._run_scope.cancel()
