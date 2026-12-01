@@ -1,9 +1,7 @@
 """What a client's torrents share"""
 
 import json
-import logging
 import os
-from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -12,10 +10,10 @@ from typing import Literal
 import anyio
 import httpx
 
+from btmc.callbacks import CallbackMixin
 from btmc.config import Config
+from btmc.logging import init_logger
 from btmc.types import Addr
-
-log = logging.getLogger(__name__)
 
 
 class BanReason(StrEnum):
@@ -32,8 +30,6 @@ What callbacks can be added for, see :meth:`.Shared.add_callback`
 - ``"ban"``: a peer was banned. Called with its address.
 """
 
-type BanCallback = Callable[[Addr], None]
-
 
 @dataclass
 class _TrackerBackoff:
@@ -44,7 +40,7 @@ class _TrackerBackoff:
     retry_at: float
 
 
-class Shared:
+class Shared(CallbackMixin[SharedEvent, [Addr]]):
     """
     What a client's torrents share, and the only way they share anything:
     who we are, limits on connections, announces and hashing, banned and blocked peers,
@@ -79,22 +75,14 @@ class Shared:
         """
         self._banned: set[Addr] = set()
         self._tracker_backoffs: dict[str, _TrackerBackoff] = {}
-        self._callbacks: dict[SharedEvent, list[BanCallback]] = {"ban": []}
-
-    def add_callback(self, event: SharedEvent, callback: BanCallback) -> None:
-        """Call ``callback`` whenever ``event`` happens"""
-        self._callbacks[event].append(callback)
-
-    def remove_callback(self, event: SharedEvent, callback: BanCallback) -> None:
-        """Stop calling a callback, like when a torrent that added it is removed"""
-        self._callbacks[event].remove(callback)
+        self._log = init_logger("protocol.shared", config)
+        super().__init__(SharedEvent)
 
     def ban(self, addr: Addr, reason: BanReason) -> None:
         """Stop every torrent from connecting to a peer"""
-        log.warning("banning %s: %s", addr, reason)
+        self._log.warning("banning %s: %s", addr, reason)
         self._banned.add(addr)
-        for callback in self._callbacks["ban"]:
-            callback(addr)
+        self._call("ban", addr)
 
     def is_banned(self, addr: Addr) -> bool:
         return addr in self._banned
@@ -141,8 +129,17 @@ class Shared:
     def load(self, path: Path) -> None:
         """
         Read what :meth:`.save` wrote, if there's anything there.
+        If what's there can't be read, it's logged and nothing is loaded,
+        and the next save replaces it. Raises OSError if the file can't be opened.
         Blocks, so run it in a worker thread.
         """
-        if path.exists():
+        if not path.exists():
+            return
+        try:
             state = json.loads(path.read_text())
-            self._banned |= {Addr.parse(ip, port) for ip, port in state["banned"]}
+            banned = {Addr.parse(ip, port) for ip, port in state["banned"]}
+        # whatever's wrong with what's in it, which might not even be a dict
+        except (ValueError, TypeError, KeyError) as e:
+            self._log.error("can't read the state in %s, starting without it: %r", path, e)
+            return
+        self._banned |= banned
