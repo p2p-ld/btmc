@@ -196,6 +196,10 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(self._check_loop)
                     await self.swarm.run()
+                    # swarm.run returns when it is closed,
+                    # and since we can't run without the swarm,
+                    # we force the rest of the tasks closed
+                    tg.cancel_scope.cancel()
         except Exception as e:
             self._error = e
         finally:
@@ -205,7 +209,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
             self.picker.close()
             self._to_check.close()
             self._checks.close()
-            await self.swarm.announce_all_stopped()
+            await self.swarm.stop()
 
             if self.status is TorrentStatus.STOPPING:
                 self.status = TorrentStatus.STOPPED
