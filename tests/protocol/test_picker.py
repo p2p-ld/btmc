@@ -4,6 +4,8 @@ from torrent_models import KiB, Torrent
 from torrent_models.hashing.hybrid import add_padfiles
 from torrent_models.types import FileItem
 
+from btmc.config import Config
+from btmc.exceptions import PieceMissing
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.picker import PiecePicker, PieceState
 from btmc.types import Block
@@ -27,7 +29,7 @@ TEN_PIECES = torrent([FileItem(path=[str(i)], length=PIECE) for i in range(10)])
 @pytest.fixture
 def picker() -> PiecePicker:
     """A picker for :data:`.TEN_PIECES`, with room for 10 pieces waiting for their check"""
-    return PiecePicker(TEN_PIECES.layout, 10)
+    return PiecePicker(TEN_PIECES.layout, Config(max_pieces_checking=10))
 
 
 def test_padding_isnt_asked_for():
@@ -36,7 +38,7 @@ def test_padding_isnt_asked_for():
     and a piece that's all padding goes straight to its check
     """
     a, b = FileItem(path=["a"], length=PIECE), FileItem(path=["b"], length=PIECE)
-    picker = PiecePicker(torrent([a, FileItem.padfile(PIECE_LENGTH), b]).layout, 10)
+    picker = PiecePicker(torrent([a, FileItem.padfile(PIECE_LENGTH), b]).layout, Config())
     checking = []
     picker.add_callback(PieceState.CHECKING, checking.extend)
     picker.want([1, 2])
@@ -56,7 +58,7 @@ def test_no_new_piece_while_checks_are_behind():
     While the most pieces allowed are waiting for their check, no new piece is started,
     though ones already started are finished, and one passing makes room for another
     """
-    picker = PiecePicker(TEN_PIECES.layout, 1)
+    picker = PiecePicker(TEN_PIECES.layout, Config(max_pieces_checking=1))
     picker.want([1, 2, 3])
     assert picker.pick(Bitfield.from_pieces(10, [2])) == Block(2, 0, 16384)
     while (block := picker.pick(Bitfield.from_pieces(10, [1]))) is not None:
@@ -105,7 +107,7 @@ def test_only_what_the_peer_has(picker):
 
 
 def test_pieces_we_have_arent_wanted():
-    picker = PiecePicker(TEN_PIECES.layout, 10, Bitfield.from_pieces(10, [5]))
+    picker = PiecePicker(TEN_PIECES.layout, Config(), Bitfield.from_pieces(10, [5]))
     wanted = []
     picker.add_callback(PieceState.OPEN, wanted.append)
     picker.want([5])
@@ -319,18 +321,19 @@ async def test_wait_for_wanted(picker):
         tg.cancel_scope.cancel()
 
 
-async def test_close_fails_waiters(picker):
-    failed = []
+async def test_close_ends_waits(picker):
+    """Once the picker is closed, waiters now and later raise that their piece is missing"""
+    missing = []
 
     async def wait() -> None:
-        with pytest.raises(RuntimeError):
+        with pytest.raises(PieceMissing):
             await picker.wait([5])
-        failed.append(True)
+        missing.append(5)
 
     async with anyio.create_task_group() as tg:
         tg.start_soon(wait)
         await anyio.wait_all_tasks_blocked()
         picker.close()
-    assert failed
-    with pytest.raises(RuntimeError):
+    assert missing == [5]
+    with pytest.raises(PieceMissing):
         await picker.wait([5])
