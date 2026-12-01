@@ -1,11 +1,13 @@
 """The commands, run the way a shell would run them"""
 
+import errno
 import logging
 
 import pytest
 from click.testing import CliRunner
 
 from btmc.cli.main import main
+from btmc.storage import PieceStore
 from btmc.utils import torrent_name
 
 from ..fixtures import ZIP_MEMBERS
@@ -33,6 +35,29 @@ def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
     assert torrent.check(dest)
 
 
+def test_fetch_fails_when_the_torrent_does(torrent_file, seeders, tmp_path, monkeypatch):
+    """A torrent that stops because something went wrong fails the command, saying what"""
+
+    def full(*args: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(PieceStore, "write", full)
+    result = CliRunner().invoke(
+        main,
+        [
+            "fetch",
+            str(torrent_file),
+            str(tmp_path / "dest"),
+            "--no-trackers",
+            "--peer",
+            str(seeders[0].addr),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "something went wrong with" in result.output
+    assert "No space left on device" in result.output
+
+
 @pytest.mark.parametrize(
     "flags,level",
     [
@@ -42,10 +67,8 @@ def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
         (["-v", "-v"], logging.DEBUG),
     ],
 )
-def test_verbosity(torrent_file, tmp_path, flags, level, monkeypatch):
-    """Each -v logs more"""
-    levels = []
-    monkeypatch.setattr(logging, "basicConfig", lambda **kwargs: levels.append(kwargs["level"]))
+def test_verbosity(torrent_file, tmp_path, flags, level):
+    """Each -v logs more to stderr"""
     CliRunner().invoke(
         main,
         [
@@ -57,7 +80,8 @@ def test_verbosity(torrent_file, tmp_path, flags, level, monkeypatch):
             "100000",
         ],
     )
-    assert levels == [level]
+    stderr = logging.getLogger("btmc").handlers[0]
+    assert stderr.level == level
 
 
 def test_fetch_piece_out_of_range(torrent_file, tmp_path):
