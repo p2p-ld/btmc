@@ -36,7 +36,7 @@ How long to stop taking connections when we're out of what they need, like async
 _RESOURCE_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
 """
 OSError codes from local resource exhaustion errors (rather than remote/network errors).
-When we have these, add a short delay before trying to restart the listener to avoid churning too hrd
+These add a short delay before trying to restart the listener to avoid churning too hard.
 """
 
 type ClientEvent = Literal["added", "removed"]
