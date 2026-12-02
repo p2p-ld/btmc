@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import logging
 from collections.abc import AsyncGenerator
 from unittest.mock import patch
@@ -167,6 +168,23 @@ async def test_close_while_waiting_for_a_place(peers: Peers):
         assert peer.shared.connections.statistics().tasks_waiting == 1
         peer.close(CloseReason.IDLE)
     assert peer.close_reason is CloseReason.IDLE
+
+
+@pytest.mark.limits
+async def test_out_of_files_to_connect(peers: Peers, monkeypatch: pytest.MonkeyPatch):
+    """Running out of file descriptors to connect with isn't held against the peer"""
+
+    async def out_of_files(*args: object) -> None:
+        # like anyio's connect_tcp, which raises its own error from the one that stopped it
+        raise OSError("All connection attempts failed") from OSError(
+            errno.EMFILE, "Too many open files"
+        )
+
+    monkeypatch.setattr(anyio, "connect_tcp", out_of_files)
+    peer = peers.new()
+    await peer.run()
+    assert peer.close_reason is CloseReason.OUT_OF_RESOURCES
+    assert not peer.penalize
 
 
 async def test_closed_before_running(peers: Peers):

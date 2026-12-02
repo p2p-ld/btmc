@@ -455,8 +455,85 @@ async def test_reset_before_its_address_is_read(client):
     # closing with a zero linger sends a reset
     remote.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     remote.close()
-    await client._incoming(stream)
+    await client._incoming(Mock(accept=AsyncMock(return_value=stream)))
     assert stream.extra(SocketAttribute.raw_socket).fileno() == -1
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "client": ClientConfig(listen_host="127.0.0.1", port=0),
+            "peers": PeerConfig(max_handshaking=2),
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.limits
+async def test_connections_waiting_for_a_handshake(client, one_torrent):
+    """
+    Only so many connections that haven't sent a handshake are accepted at once,
+    apart from the limit on peers' connections. More wait to be accepted until one is done.
+    """
+    one_torrent.want([0])
+    shared = client._shared
+    silent = [await anyio.connect_tcp("127.0.0.1", client.port) for _ in range(3)]
+    with anyio.fail_after(1):
+        while shared.handshaking.statistics().tasks_waiting < 1:
+            await anyio.sleep(0.01)
+    assert shared.handshaking.borrowed_tokens == 2
+    assert shared.connections.borrowed_tokens == 0
+    for stream in silent:
+        await stream.aclose()
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as stream:
+        await stream.send(Handshake(one_torrent.info_hashes[0], b"B" * 20).encode())
+        handshake = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
+    assert handshake.peer_id == client.peer_id
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"client": ClientConfig(accept_backoff=0.1, max_accept_backoff=0.3)}],
+    indirect=True,
+)
+async def test_accept_backoff(client):
+    """
+    When we're out of what connections need, like file descriptors, we wait before accepting
+    again, twice as long each time in a row up to the most, until one is accepted.
+    A connection failing as it's accepted is skipped without waiting.
+    """
+    accepted = AsyncMock(extra=Mock(side_effect=anyio.TypedAttributeLookupError))
+    results = iter(
+        [
+            OSError(errno.EMFILE, "Too many open files"),
+            OSError(errno.EMFILE, "Too many open files"),
+            OSError(errno.ECONNABORTED, "Software caused connection abort"),
+            OSError(errno.EMFILE, "Too many open files"),
+            accepted,
+            OSError(errno.EMFILE, "Too many open files"),
+        ]
+    )
+    done = anyio.Event()
+    attempts = []
+
+    async def accept() -> AsyncMock:
+        attempts.append(anyio.current_time())
+        result = next(results, None)
+        if result is None:
+            done.set()
+            await anyio.Event().wait()
+        if isinstance(result, OSError):
+            raise result
+        return result
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(client._serve, Mock(accept=accept), tg)
+        await done.wait()
+        tg.cancel_scope.cancel()
+    waits = [later - earlier for earlier, later in itertools.pairwise(attempts)]
+    for waited, expected in zip(waits, [0.1, 0.2, 0, 0.3, 0, 0.1], strict=True):
+        assert expected <= waited < expected + 0.09
+    accepted.aclose.assert_awaited()
 
 
 @pytest.mark.parametrize(
