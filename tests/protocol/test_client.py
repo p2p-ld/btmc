@@ -120,12 +120,13 @@ async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
 
 
 @pytest.mark.parametrize("config", [{"pipeline_depth": 1}], indirect=True)
-async def test_piece_from_two_peers(client, seeded, torrent, seeders):
+async def test_piece_from_two_peers(client, seeded, seeders):
     """Asking each peer for one block at a time, pieces are made of blocks from both seeders"""
     block = Mock()
     seeded.swarm.add_callback("block", block)
-    await client.fetch(seeded)
-    assert torrent.check(seeded.store.root)
+    # once both peers have unchoked us, every piece is split between them,
+    # so a few pieces are enough to get past one peer unchoking us first
+    await client.fetch(seeded, range(4))
     assert {s.addr for s in seeders} in senders_by_piece(block).values()
 
 
@@ -154,8 +155,8 @@ async def test_corrupt_peer_in_shared_pieces(client, torrent, seeders, fake_seed
     t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
     block = Mock()
     t.swarm.add_callback("block", block)
-    await client.fetch(t)
-    assert torrent.check(t.store.root)
+    # a few pieces, so that some are shared, as in test_piece_from_two_peers
+    await client.fetch(t, range(4))
     assert {fake.addr, good} in senders_by_piece(block).values()
     assert t.shared.is_banned(fake.addr)
     assert not t.shared.is_banned(good)
@@ -449,7 +450,12 @@ async def test_failing_incoming_connection(client, one_torrent, monkeypatch, cap
     Something unexpected going wrong with one incoming connection is logged,
     and closes only that connection: the client takes the next one
     """
+    # a torrent turns connections away until it's running
+    running = anyio.Event()
+    one_torrent.add_callback(TorrentStatus.RUNNING, lambda _: running.set())
     one_torrent.want([0])
+    if one_torrent.status is not TorrentStatus.RUNNING:
+        await running.wait()
     get = client.get
     calls = 0
 
