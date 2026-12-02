@@ -67,7 +67,9 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
         self.http = http
         connections = config.peers.connections.client
         self.connections = anyio.CapacityLimiter(math.inf if connections is None else connections)
-        """Peer connections across all torrents"""
+        """Peer connections across all torrents, once their handshake is read"""
+        self.handshaking = anyio.CapacityLimiter(config.peers.max_handshaking)
+        """Incoming connections waiting for their handshake, across all torrents"""
         announces = config.trackers.announces.client
         self.announces = anyio.CapacityLimiter(math.inf if announces is None else announces)
         """Announces in progress across all torrents"""
