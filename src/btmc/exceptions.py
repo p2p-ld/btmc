@@ -1,3 +1,12 @@
+import errno
+
+RESOURCE_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
+"""
+``errno`` of an ``OSError`` that means we're out of something, like file descriptors,
+rather than that anything is wrong with what we tried. It frees up, so it's waited out.
+"""
+
+
 class BtmcError(Exception):
     """Something btmc raises on purpose"""
 

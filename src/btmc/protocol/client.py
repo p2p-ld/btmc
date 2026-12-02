@@ -2,9 +2,7 @@
 
 import asyncio
 import contextlib
-import errno
 import ipaddress
-import logging
 import os
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -12,12 +10,13 @@ from typing import Any, Literal, cast
 
 import anyio
 import httpx
-from anyio.abc import IPSockAddrType, Listener, SocketAttribute, SocketStream, TaskGroup
+from anyio.abc import IPSockAddrType, SocketAttribute, SocketListener, TaskGroup, TaskStatus
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
 from btmc.callbacks import CallbackMixin
 from btmc.config import Config
+from btmc.exceptions import RESOURCE_ERRORS
 from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.peer import PEER_ERRORS
@@ -28,16 +27,6 @@ from btmc.utils import torrent_name, wire_hash
 
 PEER_ID_PREFIX = b"-SC0001-"
 """The start of our peer id, which tells peers what client we are"""
-ACCEPT_RETRY_DELAY = 1
-"""
-How long to stop taking connections when we're out of what they need, like asyncio does.
-*probably* doesn't need to be configurable... but if you see this and want it, feel free to PR.
-"""
-_RESOURCE_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
-"""
-OSError codes from local resource exhaustion errors (rather than remote/network errors).
-These add a short delay before trying to restart the listener to avoid churning too hard.
-"""
 
 type ClientEvent = Literal["added", "removed"]
 """
@@ -147,8 +136,10 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                 # run them torrents
                 async with anyio.create_task_group() as tg:
                     self._tg = tg
-                    if listener is not None:
-                        tg.start_soon(self._serve, listener, tg)
+                    # one for each address, like IPv4 and IPv6 for a host name
+                    for each in listener.listeners if listener is not None else []:
+                        assert isinstance(each, SocketListener)
+                        tg.start_soon(self._serve, each, tg)
                     self._running.set()
                     # done already if start's caller was cancelled
                     if not ready.done():
@@ -290,54 +281,74 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
 
     # ---- incoming connections ----
 
-    async def _serve(self, listener: Listener[SocketStream], tg: TaskGroup) -> None:
+    async def _serve(self, listener: SocketListener, tg: TaskGroup) -> None:
         """
-        Take incoming connections until the client stops.
-        anyio stops taking them on any _error, even one from a single connection,
-        like it being reset as soon as it's made,
-        so because a single connection shouldn't crash the whole listener, we retry
+        Take incoming connections until the client stops, each in a task of its own.
+        A connection that fails as it's accepted, like one reset as soon as it's made,
+        is skipped. When we're out of what connections need, like file descriptors,
+        we wait before accepting more with a growing delay
+        see :attr:`.ClientConfig.resource_backoff`.
         """
+        config = self.config.client
+        delay = config.resource_backoff
         while True:
             try:
-                await listener.serve(self._incoming, tg)
-            except* OSError as errors:
-                resource_error = errors.subgroup(
-                    lambda e: getattr(e, "errno", None) in _RESOURCE_ERRORS
-                )
-                level = logging.WARNING if resource_error else logging.DEBUG
-                self._log.log(level, "couldn't accept a connection: %r", errors.exceptions)
-                if resource_error:
-                    await anyio.sleep(ACCEPT_RETRY_DELAY)
+                await tg.start(self._incoming, listener)
+            except OSError as e:
+                if e.errno not in RESOURCE_ERRORS:
+                    self._log.debug("couldn't accept a connection: %r", e)
+                    continue
+                self._log.warning("couldn't accept a connection, waiting %gs: %r", delay, e)
+                await anyio.sleep(delay)
+                delay = min(delay * 2, config.max_resource_backoff)
+            else:
+                delay = config.resource_backoff
 
-    async def _incoming(self, stream: SocketStream) -> None:
+    async def _incoming(
+        self, listener: SocketListener, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+    ) -> None:
         """
-        Read an incoming connection's handshake, and hand it to its torrent.
+        Accept a connection, read its handshake, and hand it to its torrent,
+        holding a place in :attr:`.Shared.handshaking` from before it's accepted until then.
         Connections from blocked addresses are closed without reading anything,
         and so are ones that were reset before we got to them.
         """
         assert self._shared is not None
-        connection = BufferedByteStream(stream)
-        accepted = False
-        try:
+        async with self._shared.handshaking:
+            stream = await listener.accept()
+
+            # receiving and starting the task status explicitly does a few things:
+            # - this releases the parent caller of `start()` to continue,
+            #   but *after* we have taken the connection from the handshaking limiter.
+            #   together, this means we don't accept arbitrary numbers of connections,
+            #   but also release the event loop promptly
+            # - it partitions errors such that before started() they go to the parent caller,
+            #   we need this to handle OSErrors that can be raised by accept()
+            #   after started() they go to the task group, so we handle them all here.
+            task_status.started()
+            connection = BufferedByteStream(stream)
+            accepted = False
             try:
-                remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
-            except anyio.TypedAttributeLookupError:
-                # a connection that's been reset isn't connected to anything, so it has no address
-                self._log.debug("incoming connection was reset before it was read")
-                return
-            addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
-            if self._shared.is_blocked(addr):
-                return
-            with anyio.fail_after(self.config.peers.handshake_timeout):
-                handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
-            t = self.get(handshake.info_hash)
-            accepted = t is not None and t.accept_connection(connection, addr, handshake)
-        except PEER_ERRORS as e:
-            self._log.debug("incoming connection failed: %r", e)
-        except Exception:
-            # one connection going wrong closes only it, in the finally, never the client
-            self._log.exception("Unhandled exception handling an incoming connection")
-        finally:
-            # including when the client stops while we wait for the handshake
-            if not accepted:
-                await anyio.aclose_forcefully(connection)
+                try:
+                    remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
+                except anyio.TypedAttributeLookupError:
+                    # a connection that's been reset isn't connected to anything,
+                    # so it has no address
+                    self._log.debug("incoming connection was reset before it was read")
+                    return
+                addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
+                if self._shared.is_blocked(addr):
+                    return
+                with anyio.fail_after(self.config.peers.handshake_timeout):
+                    handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
+                t = self.get(handshake.info_hash)
+                accepted = t is not None and t.accept_connection(connection, addr, handshake)
+            except PEER_ERRORS as e:
+                self._log.debug("incoming connection failed: %r", e)
+            except Exception:
+                # one connection going wrong closes only it, in the finally, never the client
+                self._log.exception("Unhandled exception handling an incoming connection")
+            finally:
+                # including when the client stops while we wait for the handshake
+                if not accepted:
+                    await anyio.aclose_forcefully(connection)
