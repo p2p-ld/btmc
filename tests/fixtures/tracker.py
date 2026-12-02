@@ -97,12 +97,8 @@ class MiniTracker:
         return peers
 
     async def next_event(self, peer_id: bytes) -> tuple[bytes, str]:
-        """
-        The info hash and event of the next announce a peer makes with an event,
-        waiting up to 5 seconds for it
-        """
-        async with asyncio.timeout(5):
-            return await self.events[peer_id].get()
+        """The info hash and event of the next announce a peer makes with an event"""
+        return await self.events[peer_id].get()
 
     def swarms_of(self, peer_id: bytes) -> set[bytes]:
         """The info hashes whose swarms a peer is in: it announced, and hasn't said it stopped"""

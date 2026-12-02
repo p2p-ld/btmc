@@ -27,6 +27,24 @@ def test_save_and_load(tmp_path: Path):
     assert not loaded.is_banned(Addr.parse("10.0.0.3", 3))
 
 
+@pytest.mark.parametrize(
+    "content",
+    ["not json", "[]", "{}", '{"banned": [["not an ip", 1]]}', '{"banned": [["10.0.0.1"]]}'],
+)
+@pytest.mark.bans
+def test_load_unreadable(tmp_path: Path, content: str, caplog: pytest.LogCaptureFixture):
+    """A state file that can't be read is logged, nothing is loaded, and saving replaces it"""
+    path = tmp_path / "state.json"
+    path.write_text(content)
+    shared = Shared(Config(), PEER_ID)
+    shared.load(path)
+    assert "can't read the state" in caplog.text
+    assert not shared.is_banned(Addr.parse("10.0.0.1", 1))
+    shared.ban(Addr.parse("10.0.0.2", 2), BanReason.BAD_DATA)
+    shared.save(path)
+    assert json.loads(path.read_text()) == {"banned": [["10.0.0.2", 2]]}
+
+
 def test_load_nothing(tmp_path: Path):
     """There's nothing to load the first time"""
     shared = Shared(Config(), PEER_ID)

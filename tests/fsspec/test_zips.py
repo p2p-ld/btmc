@@ -4,11 +4,13 @@ and the filesystem's async files and status, which the mount uses
 """
 
 import io
+import logging
 import zipfile
 
 import pytest
 
 from btmc.fsspec.filesystem import FetchMode, FileStatus, NodeKind, Stat, TorrentFileSystem, _Tree
+from btmc.logging import BtmcLogger
 
 from ..fixtures import ZIP_MEMBERS
 
@@ -145,7 +147,7 @@ def test_tree_from_zip_leaves_out_unsafe_and_clashing_names():
         zf.writestr("f/g.txt", b"x")
         zf.writestr("ok.txt", b"again")
     with zipfile.ZipFile(buf) as zf:
-        tree = _Tree.from_zip(zf, "test.zip")
+        tree = _Tree.from_zip(zf, "test.zip", BtmcLogger(logging.getLogger("test")))
     assert sorted(tree.children[""]) == ["d", "f", "ok.txt"]
     assert tree.stats["d"] == Stat(NodeKind.DIRECTORY, 0)
     assert tree.children["d"] == []

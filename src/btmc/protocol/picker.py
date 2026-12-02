@@ -1,6 +1,6 @@
 """The state of every piece of a torrent, and choosing which block to ask a peer for"""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -9,11 +9,12 @@ import anyio
 from torrent_models.layout import FileLayout
 from torrent_models.types.v2 import BLOCK_SIZE
 
+from btmc.callbacks import CallbackMixin
+from btmc.config import Config
+from btmc.exceptions import PieceMissing
+from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield
 from btmc.types import Block, BlockLength, BlockOffset, PieceIndex
-
-type PieceCallback = Callable[[list[PieceIndex]], None]
-"""Called with pieces that just entered a state, see :meth:`.PiecePicker.add_callback`"""
 
 DEFAULT_PRIORITY = 1
 
@@ -47,7 +48,7 @@ class _WantedPiece:
     received: set[BlockOffset] = field(default_factory=set)
 
 
-class PiecePicker:
+class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
     """
     The state of every piece of a torrent.
 
@@ -72,23 +73,25 @@ class PiecePicker:
 
     Padfiles at the end of a piece are all zeros, so they're never asked for (BEP 47).
 
-    Callbacks added with :meth:`.add_callback` hear about pieces entering a state.
+    Callbacks added with :meth:`.add_callback` for a state are called with the pieces
+    that just entered it. Pieces wanted together come in one call, in the order they were wanted.
 
     Args:
         layout: the torrent's pieces and files
-        max_checking: the most pieces waiting for their hash check before no more are started
+        config: settings, including :attr:`.Config.max_pieces_checking`
         have: the pieces we have already
     """
 
-    def __init__(self, layout: FileLayout[Any], max_checking: int, have: Bitfield | None = None):
+    def __init__(self, layout: FileLayout[Any], config: Config, have: Bitfield | None = None):
+        self._log = init_logger("protocol.picker", config)
+        super().__init__(PieceState)
         self.n_pieces = layout.n_pieces
         self._layout = layout
-        self._max_checking = max_checking
+        self._max_checking = config.max_pieces_checking
         self.have = Bitfield(self.n_pieces) if have is None else have
         """Pieces that passed their hash check and were written. Only the picker changes it."""
         self._wanted: dict[PieceIndex, _WantedPiece] = {}
         """Wanted pieces we don't have yet, in the order they were first wanted"""
-        self._callbacks: dict[PieceState, list[PieceCallback]] = {state: [] for state in PieceState}
         self._done: dict[PieceIndex, anyio.Event] = {}
         """Set when the piece passes, for anyone waiting for it"""
         self._has_wanted = anyio.Event()
@@ -106,21 +109,6 @@ class PiecePicker:
         if (piece := self._wanted.get(index)) is not None:
             return piece.state
         return PieceState.UNWANTED
-
-    def add_callback(self, state: PieceState, callback: PieceCallback) -> None:
-        """
-        Call ``callback`` with pieces whenever they enter ``state``.
-        Pieces wanted together come in one call, in the order they were wanted.
-        """
-        self._callbacks[state].append(callback)
-
-    def remove_callback(self, state: PieceState, callback: PieceCallback) -> None:
-        """Stop calling a callback, like when whatever added it goes away before the torrent"""
-        self._callbacks[state].remove(callback)
-
-    def _entered(self, state: PieceState, pieces: list[PieceIndex]) -> None:
-        for callback in self._callbacks[state]:
-            callback(pieces)
 
     # ---- wanting and waiting ----
 
@@ -141,7 +129,7 @@ class PiecePicker:
                 new.append(index)
         if new:
             self._has_wanted.set()
-            self._entered(PieceState.OPEN, new)
+            self._call(PieceState.OPEN, new)
 
     async def wait_for_wanted(self) -> None:
         """Return once anything is wanted, right away if something is already"""
@@ -159,7 +147,7 @@ class PiecePicker:
         """
         Want the pieces, and return once we have all of them.
         Stopping waiting doesn't stop them being wanted.
-        Raises RuntimeError if the picker is closed first.
+        Raises PieceMissing if the wait ends without one, which happens when the picker is closed.
         """
         pieces = list(pieces)
         self.want(pieces)
@@ -169,10 +157,10 @@ class PiecePicker:
             if not self._closed:
                 await self._done.setdefault(index, anyio.Event()).wait()
             if index not in self.have:
-                raise RuntimeError("stopped before the pieces arrived")
+                raise PieceMissing(f"the picker returned before piece {index} was present")
 
     def close(self) -> None:
-        """Stop, and fail everything waiting"""
+        """Stop, so everything waiting, now and later, raises PieceMissing"""
         self._closed = True
         for event in self._done.values():
             event.set()
@@ -189,7 +177,7 @@ class PiecePicker:
         self.have.add(index)
         if (event := self._done.pop(index, None)) is not None:
             event.set()
-        self._entered(PieceState.HAVE, [index])
+        self._call(PieceState.HAVE, [index])
 
     def found(self, pieces: list[PieceIndex]) -> None:
         """
@@ -209,12 +197,12 @@ class PiecePicker:
         if had_wanted and not self._wanted:
             self._has_wanted = anyio.Event()
         if new:
-            self._entered(PieceState.HAVE, new)
+            self._call(PieceState.HAVE, new)
 
     def failed(self, index: PieceIndex) -> None:
         """A piece failed its hash check, so fetch it again"""
         self._checking(index).state = PieceState.OPEN
-        self._entered(PieceState.OPEN, [index])
+        self._call(PieceState.OPEN, [index])
 
     def _checking(self, index: PieceIndex) -> _WantedPiece:
         piece = self._wanted.get(index)
@@ -261,7 +249,7 @@ class PiecePicker:
         piece.unrequested = dict.fromkeys(piece.blocks)
         piece.received = set()
         piece.state = PieceState.DOWNLOADING if piece.blocks else PieceState.CHECKING
-        self._entered(piece.state, [index])
+        self._call(piece.state, [index])
         return bool(piece.blocks)
 
     @staticmethod
@@ -287,7 +275,7 @@ class PiecePicker:
         piece.unrequested.pop(block.begin, None)
         if len(piece.received) == len(piece.blocks):
             piece.state = PieceState.CHECKING
-            self._entered(PieceState.CHECKING, [block.piece])
+            self._call(PieceState.CHECKING, [block.piece])
         return True
 
     def release_blocks(self, blocks: Iterable[Block]) -> None:

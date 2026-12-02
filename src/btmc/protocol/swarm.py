@@ -1,15 +1,15 @@
-import contextlib
-import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import anyio
 from anyio.abc import TaskGroup
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
+from btmc.callbacks import CallbackMixin
 from btmc.exceptions import TrackerError, TrackerRefused
+from btmc.logging import init_logger
 from btmc.protocol.messages import (
     AnnounceEvent,
     AnnounceRequest,
@@ -27,9 +27,7 @@ from btmc.protocol.picker import PiecePicker, PieceState
 from btmc.protocol.shared import BanReason, Shared
 from btmc.protocol.tracker import announce, check_url
 from btmc.types import Addr, AnyAddr, Block, DomainAddr, PieceIndex
-from btmc.utils import info_hashes
-
-log = logging.getLogger(__name__)
+from btmc.utils import info_hashes, torrent_name
 
 type SwarmEvent = Literal["block", "connected", "disconnected"]
 """
@@ -45,12 +43,6 @@ What callbacks can be added for, see :meth:`.Swarm.add_callback`
 type BlockCallback = Callable[[Block, bytes, Addr], None]
 
 
-class _Callbacks(TypedDict):
-    block: list[BlockCallback]
-    connected: list[ConnectionCallback]
-    disconnected: list[ConnectionCallback]
-
-
 @dataclass
 class _Candidate:
     """A peer we could connect to"""
@@ -60,7 +52,7 @@ class _Candidate:
     retry_at: float = 0
 
 
-class Swarm:
+class Swarm(CallbackMixin[SwarmEvent, ...]):
     """
     Manages the peers of one torrent
 
@@ -109,6 +101,8 @@ class Swarm:
         shared.add_callback("ban", self._banned)
 
         self.config = shared.config
+        self._log = init_logger("protocol.swarm", self.config, torrent_name(torrent))
+        super().__init__(SwarmEvent)
         self.n_pieces = torrent.layout.n_pieces
         self.piece_length = torrent.info.piece_length
         self.info_hashes = info_hashes(torrent)
@@ -128,76 +122,71 @@ class Swarm:
         self._downloaded = 0
         """Bytes of every block that's arrived, for announces"""
 
-        self._callbacks: _Callbacks = {"block": [], "connected": [], "disconnected": []}
         self._candidates: dict[Addr, _Candidate] = {}
         self._tg: TaskGroup | None = None
-        self._stopping = False
+        self._run_scope = anyio.CancelScope()
         self._stopped = anyio.Event()
 
-    @overload
-    def add_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
+    if TYPE_CHECKING:
 
-    @overload
-    def add_callback(
-        self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-    ) -> None: ...
+        @overload  # type: ignore[override]
+        def add_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
 
-    def add_callback(self, event: SwarmEvent, callback: BlockCallback | ConnectionCallback) -> None:
-        """Call ``callback`` whenever ``event`` happens"""
-        if event not in self._callbacks:
-            raise ValueError(f"no such event: {event}")
-        # the overloads make sure the callback is the right kind for the event
-        self._callbacks[event].append(callback)  # type: ignore[arg-type]
+        @overload
+        def add_callback(
+            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
+        ) -> None: ...
 
-    @overload
-    def remove_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
+        def add_callback(self, event: SwarmEvent, callback: Callable[..., None]) -> None: ...
 
-    @overload
-    def remove_callback(
-        self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-    ) -> None: ...
+        @overload  # type: ignore[override]
+        def remove_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
 
-    def remove_callback(
-        self, event: SwarmEvent, callback: BlockCallback | ConnectionCallback
-    ) -> None:
-        """Stop calling a callback, like when whatever added it goes away before the torrent"""
-        if event not in self._callbacks:
-            raise ValueError(f"no such event: {event}")
-        self._callbacks[event].remove(callback)  # type: ignore[arg-type]
+        @overload
+        def remove_callback(
+            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
+        ) -> None: ...
+
+        def remove_callback(self, event: SwarmEvent, callback: Callable[..., None]) -> None: ...
 
     async def run(self) -> None:
-        """Run until stopped, then tell the trackers we stopped"""
+        """Run until stopped"""
         try:
-            async with anyio.create_task_group() as self._tg:
-                if self._stopping:
-                    self._tg.cancel_scope.cancel()
-                for url in self.trackers:
-                    for info_hash in self.info_hashes:
-                        self._tg.start_soon(self._announce_loop, url, info_hash)
-                for addr in self.known_peers:
-                    if isinstance(addr, DomainAddr):
-                        self._tg.start_soon(self._resolve_candidate, addr, self.info_hashes)
-                        continue
-                    for info_hash in self.info_hashes:
-                        self.add_candidate(addr, info_hash)
-                self._connect(anyio.current_time())
-                while True:
-                    await anyio.sleep(self.config.connect_interval)
-                    self._heartbeat(anyio.current_time())
+            with self._run_scope:
+                async with anyio.create_task_group() as self._tg:
+                    for url in self.trackers:
+                        for info_hash in self.info_hashes:
+                            self._tg.start_soon(self._announce_loop, url, info_hash)
+                    for addr in self.known_peers:
+                        if isinstance(addr, DomainAddr):
+                            self._tg.start_soon(self._resolve_candidate, addr, self.info_hashes)
+                            continue
+                        for info_hash in self.info_hashes:
+                            self.add_candidate(addr, info_hash)
+                    self._connect(anyio.current_time())
+                    while True:
+                        await anyio.sleep(self.config.connect_interval)
+                        self._heartbeat(anyio.current_time())
         finally:
             self._tg = None
             # the client's other torrents can still ban peers after this one is gone
             self.shared.remove_callback("ban", self._banned)
-            with anyio.CancelScope(shield=True):
-                await self._announce_all_stopped()
             self._stopped.set()
 
     async def stop(self) -> None:
         """Close every connection, and tell the trackers we stopped"""
-        self._stopping = True
-        if self._tg is not None:
-            self._tg.cancel_scope.cancel()
-        await self._stopped.wait()
+        self._run_scope.cancel()
+
+        # announce stopped after the main run scope is canceled:
+        # the picker shuts off first so that waiters from fetch et al. return
+        # waiters should not care about us letting trackers know we're stopping.
+        with anyio.CancelScope(shield=True):
+            if self._tg is not None:
+                await self._stopped.wait()
+            with anyio.move_on_after(self.config.stopped_announce_timeout):
+                async with anyio.create_task_group() as tg:
+                    for url, info_hash in list(self.announced):
+                        tg.start_soon(self._announce_stopped, url, info_hash)
 
     def accept_connection(
         self, connection: BufferedByteStream, addr: Addr, handshake: Handshake
@@ -228,7 +217,7 @@ class Swarm:
         """If nothing is wanted and other torrents are waiting for a connection, close ours"""
         if not self.picker.n_wanted and self.shared.connections.statistics().tasks_waiting:
             for peer in self.peers.values():
-                self.remove_peer(peer, CloseReason.NEEDED_ELSEWHERE)
+                peer.close(CloseReason.NEEDED_ELSEWHERE)
 
     # ---- peers ----
 
@@ -251,25 +240,24 @@ class Swarm:
                 addr = await name.resolve()
         # including the TimeoutError from fail_after
         except OSError as e:
-            log.debug("couldn't look up %s: %r", name, e)
+            self._log.debug("couldn't look up %s: %r", name, e)
+            return
+        except Exception:
+            self._log.exception("Unhandled exception resolving %s", name)
             return
         for info_hash in info_hashes:
             self.add_candidate(addr, info_hash)
         self._connect(anyio.current_time())
 
-    def remove_peer(self, peer: Peer, reason: CloseReason) -> None:
-        """Close a connection. It's forgotten once it has finished closing."""
-        peer.close(reason)
-
     def _peer_ended(self, peer: Peer, now: float) -> None:
         """
         A connection ended: forget it, say so if it had connected,
-        and wait before trying the peer again
+        and wait before trying the peer again.
+        The only way a connection leaves the swarm, whatever closed it.
         """
         del self.peers[peer.addr]
         if peer.connected_at is not None:
-            for callback in self._callbacks["disconnected"]:
-                callback(peer)
+            self._call("disconnected", peer)
         if peer.close_reason is not None and peer.close_reason.ban:
             self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
         candidate = self._candidates.get(peer.addr)
@@ -314,16 +302,21 @@ class Swarm:
         peer.add_callback("message", self._handle_message)
         peer.add_callback("released", self._released)
         peer.add_callback("connected", self._peer_connected)
-        self.peers[peer.addr] = peer
         self._tg.start_soon(self._run_peer, peer)
+        # only once its task exists, which always starts, even if it's canceled first,
+        # so the task's finally always forgets it
+        self.peers[peer.addr] = peer
 
     async def _run_peer(self, peer: Peer) -> None:
         """Run a connection to a peer until it closes, then connect to another one"""
         try:
             await peer.run()
+        except Exception:
+            # run is self-closing, so we don't need to handle its cleanup here
+            self._log.exception("Unhandled exception connecting to %s", peer.addr)
         finally:
+            # the cleanup we do is at the swarm level: bookkeeping on bans, etc.
             self._peer_ended(peer, anyio.current_time())
-            log.debug("%s closed: %s %r", peer, peer.close_reason, peer.close_error)
         # not reached when we're stopping, since run raises the cancellation
         self._connect(anyio.current_time())
 
@@ -352,7 +345,7 @@ class Swarm:
     def _banned(self, addr: Addr) -> None:
         self._candidates.pop(addr, None)
         if (peer := self.peers.get(addr)) is not None:
-            self.remove_peer(peer, CloseReason.BANNED)
+            peer.close(CloseReason.BANNED)
 
     def _released(self, peer: Peer, blocks: list[Block]) -> None:
         """A peer won't send blocks we asked it for, so ask the other peers"""
@@ -361,8 +354,7 @@ class Swarm:
             self._fill(other)
 
     def _peer_connected(self, peer: Peer) -> None:
-        for callback in self._callbacks["connected"]:
-            callback(peer)
+        self._call("connected", peer)
 
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
         """Handle a message from a peer. A piece this completes goes on the queue to be checked."""
@@ -380,8 +372,7 @@ class Swarm:
                 peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
             case Piece(index=index, begin=begin, block=data):
                 self._downloaded += len(data)
-                for callback in self._callbacks["block"]:
-                    callback(Block(index, begin, len(data)), data, peer.addr)
+                self._call("block", Block(index, begin, len(data)), data, peer.addr)
                 self._fill(peer)
 
     def _fill(self, peer: Peer) -> None:
@@ -409,7 +400,13 @@ class Swarm:
             await self.picker.wait_for_wanted()
             # another torrent might have found the tracker down while we waited
             await anyio.sleep_until(self.shared.tracker_ready_at(url))
-            await anyio.sleep_until(await self._announce(url, info_hash))
+            try:
+                next_at = await self._announce(url, info_hash)
+            except Exception:
+                self._log.exception("Unhandled exception when announcing to %s", url)
+                self.shared.announced(url, anyio.current_time(), answered=False)
+                next_at = self.shared.tracker_ready_at(url)
+            await anyio.sleep_until(next_at)
             if not self.picker.n_wanted and (url, info_hash) in self.announced:
                 await self._announce_stopped(url, info_hash)
 
@@ -425,17 +422,17 @@ class Swarm:
             async with self.shared.announces:
                 response = await announce(url, request, http=self.shared.http, config=self.config)
         except TrackerRefused as e:
-            log.debug("%s refused %s: %s", url, info_hash.hex(), e)
+            self._log.info("%s refused %s: %r", url, info_hash.hex(), str(e))
             now = anyio.current_time()
             self.shared.announced(url, now)
             return now + self.config.announce_retry
         except TrackerError as e:
-            log.debug("announce to %s failed: %s", url, e)
+            self._log.info("announce to %s failed: %s", url, e)
             self.shared.announced(url, anyio.current_time(), answered=False)
             return self.shared.tracker_ready_at(url)
         now = anyio.current_time()
         self.shared.announced(url, now)
-        log.debug("%s gave %d peers for %s", url, len(response.peers), info_hash.hex())
+        self._log.info("%s gave %d peers for %s", url, len(response.peers), info_hash.hex())
         self.announced.add((url, info_hash))
         async with anyio.create_task_group() as tg:
             for addr in response.peers:
@@ -453,16 +450,16 @@ class Swarm:
 
     async def _announce_stopped(self, url: str, info_hash: bytes) -> None:
         request = self._announce_request(info_hash, AnnounceEvent.STOPPED)
-        with contextlib.suppress(TrackerError):
+        try:
             async with self.shared.announces:
                 await announce(url, request, http=self.shared.http, config=self.config)
+        except TrackerError as e:
+            self._log.debug(
+                "Handled error while attempting to announce to %s we stopped: %r", url, e
+            )
+        except Exception:
+            self._log.exception("Unhandled exception announcing we have stopped to %s", url)
         self.announced.discard((url, info_hash))
-
-    async def _announce_all_stopped(self) -> None:
-        with anyio.move_on_after(self.config.stopped_announce_timeout):
-            async with anyio.create_task_group() as tg:
-                for url, info_hash in list(self.announced):
-                    tg.start_soon(self._announce_stopped, url, info_hash)
 
     def _announce_request(self, info_hash: bytes, event: AnnounceEvent) -> AnnounceRequest:
         left = (self.n_pieces - self.picker.have.count()) * self.piece_length
@@ -482,7 +479,7 @@ class Swarm:
             try:
                 check_url(url)
             except TrackerError as e:
-                log.info("skipping tracker %r: %s", url, e)
+                self._log.info("skipping tracker %r: %s", url, e)
             else:
                 trackers.append(url)
         return trackers

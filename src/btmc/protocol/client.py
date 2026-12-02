@@ -2,19 +2,23 @@
 
 import asyncio
 import contextlib
+import errno
 import ipaddress
+import logging
 import os
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import anyio
 import httpx
-from anyio.abc import IPSockAddrType, SocketAttribute, SocketStream, TaskGroup
+from anyio.abc import IPSockAddrType, Listener, SocketAttribute, SocketStream, TaskGroup
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
+from btmc.callbacks import CallbackMixin
 from btmc.config import Config
+from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.peer import PEER_ERRORS
 from btmc.protocol.shared import Shared
@@ -24,19 +28,28 @@ from btmc.utils import torrent_name, wire_hash
 
 PEER_ID_PREFIX = b"-SC0001-"
 """The start of our peer id, which tells peers what client we are"""
+ACCEPT_RETRY_DELAY = 1
+"""
+How long to stop taking connections when we're out of what they need, like asyncio does.
+*probably* doesn't need to be configurable... but if you see this and want it, feel free to PR.
+"""
+_RESOURCE_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
+"""
+OSError codes from local resource exhaustion errors (rather than remote/network errors).
+These add a short delay before trying to restart the listener to avoid churning too hard.
+"""
 
 type ClientEvent = Literal["added", "removed"]
 """
 What callbacks can be added for, see :meth:`.Client.add_callback`
 
 - ``"added"``: a torrent was added. Called with the torrent.
-- ``"removed"``: a torrent was removed or stopped running. Called with the torrent.
+- ``"removed"``: a torrent was removed, or stopped because the client is stopping.
+  Called with the torrent.
 """
 
-type TorrentCallback = Callable[[TorrentState], None]
 
-
-class Client:
+class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     """
     Fetches pieces of many torrents, each a :class:`.TorrentState`.
 
@@ -70,7 +83,8 @@ class Client:
         self._running = asyncio.Event()
         """Set while the client runs, from when it's started until it starts stopping"""
         self._stopping = asyncio.Event()
-        self._callbacks: dict[ClientEvent, list[TorrentCallback]] = {"added": [], "removed": []}
+        self._log = init_logger("protocol.client", self.config)
+        super().__init__(ClientEvent)
 
     async def __aenter__(self) -> "Client":
         await self.start()
@@ -134,7 +148,7 @@ class Client:
                 async with anyio.create_task_group() as tg:
                     self._tg = tg
                     if listener is not None:
-                        tg.start_soon(listener.serve, self._incoming)
+                        tg.start_soon(self._serve, listener, tg)
                     self._running.set()
                     # done already if start's caller was cancelled
                     if not ready.done():
@@ -177,14 +191,6 @@ class Client:
         assert self._shared is not None
         return self._shared.port
 
-    def add_callback(self, event: ClientEvent, callback: TorrentCallback) -> None:
-        """Call ``callback`` whenever ``event`` happens"""
-        self._callbacks[event].append(callback)
-
-    def remove_callback(self, event: ClientEvent, callback: TorrentCallback) -> None:
-        """Stop calling a callback, like when whatever added it goes away before the client"""
-        self._callbacks[event].remove(callback)
-
     # ---- torrents ----
 
     @property
@@ -222,8 +228,7 @@ class Client:
         for info_hash in t.info_hashes:
             self._by_hash[info_hash] = t
         self._tg.start_soon(self._run_torrent, t)
-        for callback in self._callbacks["added"]:
-            callback(t)
+        self._call("added", t)
         return t
 
     def get(self, info_hash: str | bytes) -> TorrentState | None:
@@ -240,6 +245,8 @@ class Client:
     async def _run_torrent(self, t: TorrentState) -> None:
         try:
             await t.run()
+        except Exception:
+            self._log.exception("%s stopped, because something went wrong", t.name)
         finally:
             self._forget(t)
 
@@ -251,8 +258,7 @@ class Client:
         for info_hash in t.info_hashes:
             if self._by_hash.get(info_hash) is t:
                 del self._by_hash[info_hash]
-        for callback in self._callbacks["removed"]:
-            callback(t)
+        self._call("removed", t)
 
     # ---- fetching ----
 
@@ -284,16 +290,41 @@ class Client:
 
     # ---- incoming connections ----
 
+    async def _serve(self, listener: Listener[SocketStream], tg: TaskGroup) -> None:
+        """
+        Take incoming connections until the client stops.
+        anyio stops taking them on any _error, even one from a single connection,
+        like it being reset as soon as it's made,
+        so because a single connection shouldn't crash the whole listener, we retry
+        """
+        while True:
+            try:
+                await listener.serve(self._incoming, tg)
+            except* OSError as errors:
+                resource_error = errors.subgroup(
+                    lambda e: getattr(e, "errno", None) in _RESOURCE_ERRORS
+                )
+                level = logging.WARNING if resource_error else logging.DEBUG
+                self._log.log(level, "couldn't accept a connection: %r", errors.exceptions)
+                if resource_error:
+                    await anyio.sleep(ACCEPT_RETRY_DELAY)
+
     async def _incoming(self, stream: SocketStream) -> None:
         """
         Read an incoming connection's handshake, and hand it to its torrent.
-        Connections from blocked addresses are closed without reading anything.
+        Connections from blocked addresses are closed without reading anything,
+        and so are ones that were reset before we got to them.
         """
         assert self._shared is not None
         connection = BufferedByteStream(stream)
         accepted = False
         try:
-            remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
+            try:
+                remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
+            except anyio.TypedAttributeLookupError:
+                # a connection that's been reset isn't connected to anything, so it has no address
+                self._log.debug("incoming connection was reset before it was read")
+                return
             addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
             if self._shared.is_blocked(addr):
                 return
@@ -301,8 +332,11 @@ class Client:
                 handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
             t = self.get(handshake.info_hash)
             accepted = t is not None and t.accept_connection(connection, addr, handshake)
-        except PEER_ERRORS:
-            pass
+        except PEER_ERRORS as e:
+            self._log.debug("incoming connection failed: %r", e)
+        except Exception:
+            # one connection going wrong closes only it, in the finally, never the client
+            self._log.exception("Unhandled exception handling an incoming connection")
         finally:
             # including when the client stops while we wait for the handshake
             if not accepted:

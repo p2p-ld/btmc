@@ -1,4 +1,5 @@
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import platformdirs
@@ -10,7 +11,7 @@ from btmc import Client, Config, TorrentState
 from .seeders import LtSeeder
 from .tracker import MiniTracker
 
-__all__ = ["client", "config", "one_torrent", "seeded", "state_dir"]
+__all__ = ["client", "config", "log_dir", "one_torrent", "seeded", "state_dir"]
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +24,24 @@ def state_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Monk
     path = tmp_path_factory.mktemp("state")
     monkeypatch.setattr(platformdirs, "user_state_path", lambda *args, **kwargs: path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def log_dir(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Path]:
+    """
+    The default :attr:`.Config.log_dir`, a new one for each test, so tests never log
+    to the real one. The ``btmc`` logger's handlers are closed after each test,
+    so one test's logging settings don't carry over to the next.
+    """
+    path = tmp_path_factory.mktemp("logs")
+    monkeypatch.setattr(platformdirs, "user_log_path", lambda *args, **kwargs: path)
+    yield path
+    root = logging.getLogger("btmc")
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        handler.close()
 
 
 @pytest.fixture

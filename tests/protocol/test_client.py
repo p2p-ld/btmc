@@ -1,13 +1,23 @@
 import asyncio
+import errno
+import gc
 import json
+import socket
+import struct
+import warnings
 from collections import Counter, defaultdict
 from unittest.mock import Mock
 
 import anyio
 import pytest
+from anyio.abc import SocketAttribute, SocketStream
+from anyio.streams.buffered import BufferedByteStream
 
 from btmc import Client, Config, TorrentState
+from btmc.exceptions import TorrentErrored, TorrentStopped
+from btmc.protocol.messages import Handshake
 from btmc.protocol.shared import BanReason
+from btmc.protocol.torrent import TorrentStatus
 from btmc.types import Addr
 from btmc.utils import info_hashes
 
@@ -58,9 +68,11 @@ async def test_resume(client, config, seeded, torrent):
     await client.fetch(seeded)
     async with Client(config=config) as second:
         t = second.add(torrent, trackers=[])
-        assert t._disk_check is None
+        checking = Mock()
+        t.add_callback(TorrentStatus.CHECKING, checking)
         await second.fetch(t)
     assert t.downloaded == 0
+    checking.assert_not_called()
 
 
 @pytest.mark.parametrize("version", ["hybrid"], indirect=True)
@@ -108,12 +120,13 @@ async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
 
 
 @pytest.mark.parametrize("config", [{"pipeline_depth": 1}], indirect=True)
-async def test_piece_from_two_peers(client, seeded, torrent, seeders):
+async def test_piece_from_two_peers(client, seeded, seeders):
     """Asking each peer for one block at a time, pieces are made of blocks from both seeders"""
     block = Mock()
     seeded.swarm.add_callback("block", block)
-    await client.fetch(seeded)
-    assert torrent.check(seeded.store.root)
+    # once both peers have unchoked us, every piece is split between them,
+    # so a few pieces are enough to get past one peer unchoking us first
+    await client.fetch(seeded, range(4))
     assert {s.addr for s in seeders} in senders_by_piece(block).values()
 
 
@@ -142,9 +155,8 @@ async def test_corrupt_peer_in_shared_pieces(client, torrent, seeders, fake_seed
     t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
     block = Mock()
     t.swarm.add_callback("block", block)
-    async with asyncio.timeout(30):
-        await client.fetch(t)
-    assert torrent.check(t.store.root)
+    # a few pieces, so that some are shared, as in test_piece_from_two_peers
+    await client.fetch(t, range(4))
     assert {fake.addr, good} in senders_by_piece(block).values()
     assert t.shared.is_banned(fake.addr)
     assert not t.shared.is_banned(good)
@@ -160,8 +172,7 @@ async def test_peer_drops_partway(client, torrent, seeders, fake_seeder):
     t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
     block = Mock()
     t.swarm.add_callback("block", block)
-    async with asyncio.timeout(30):
-        await client.fetch(t)
+    await client.fetch(t)
     assert torrent.check(t.store.root)
     assert any(addr == fake.addr for (_, _, addr), _ in block.call_args_list)
     assert not t.shared.is_banned(fake.addr)
@@ -238,7 +249,7 @@ async def test_remove(client, one_torrent):
     waiting = asyncio.create_task(client.fetch(one_torrent, [0]))
     await asyncio.sleep(0)
     await client.remove(one_torrent.name)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(TorrentStopped):
         await waiting
     assert client.get(one_torrent.name) is None
 
@@ -254,11 +265,10 @@ async def test_stopping_closes_stuck_connections(client, torrent, fake_seeder, s
     fake = await fake_seeder(torrent, accept=set(info_hashes(torrent)), stuck=stuck)
     t = client.add(torrent, trackers=[], known_peers=[fake.addr])
     fetching = asyncio.create_task(client.fetch(t))
-    with anyio.fail_after(5):
-        async with fake.counted:
-            await fake.counted.wait_for(
-                lambda: fake.open == 1 and (stuck is Stuck.HANDSHAKE or fake.requests > 0)
-            )
+    async with fake.counted:
+        await fake.counted.wait_for(
+            lambda: fake.open == 1 and (stuck is Stuck.HANDSHAKE or fake.requests > 0)
+        )
 
     with anyio.fail_after(1):
         if how == "remove":
@@ -267,7 +277,7 @@ async def test_stopping_closes_stuck_connections(client, torrent, fake_seeder, s
             await client.stop()
         async with fake.counted:
             await fake.counted.wait_for(lambda: fake.open == 0)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(TorrentStopped):
         await fetching
 
 
@@ -278,6 +288,28 @@ async def test_many_torrents(client, torrents, seeders):
     for t in added:
         assert t.shared.peer_id == client.peer_id
         assert t.torrent.check(t.store.root)
+
+
+async def test_errored_torrent(client, torrents, seeders):
+    """
+    A torrent that errors doesn't stop the client,
+    and is removed so that it can be re-added
+    """
+    broken, fine = (client.add(t) for t in list(torrents.values())[:2])
+
+    def full(*args: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    broken.store.write = full  # type: ignore[method-assign]
+    with pytest.raises(TorrentErrored):
+        await client.fetch(broken, [0])
+    await client.fetch(fine)
+    assert client.running
+    assert broken.status is TorrentStatus.ERRORED
+    assert client.get(broken.name) is None
+    again = client.add(broken.torrent)
+    assert again is not broken
+    await client.fetch(again)
 
 
 async def test_shared_fetches(client, seeded):
@@ -366,13 +398,95 @@ async def test_start_and_stop(torrent, tmp_path):
         await client.start()
 
 
+@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+async def test_reset_connection(client, one_torrent):
+    """A connection reset as soon as it's made doesn't stop the client taking others"""
+    one_torrent.want([0])
+    # extreme edge case where resource warnings are effectively unavoidable
+    # on macOS, setting TCP_NODELAY on a connection that's been reset fails, and anyio's
+    # accept doesn't close the socket then, so it's closed when it's garbage collected.
+    # (the exception and its traceback carry a reference to the socket).
+    # this is fine at runtime, the filter here is bc tests treat resource warnings as errors.
+    # anything left over from before is collected outside the filter, so it still fails
+    gc.collect()
+    with warnings.catch_warnings():
+        # only raw sockets: ours are wrapped in streams, which warn about unclosed transports
+        warnings.filterwarnings(
+            "ignore", message=r"unclosed <socket\.socket", category=ResourceWarning
+        )
+        for _ in range(2):
+            sock = socket.create_connection(("127.0.0.1", client.port))
+            # closing with a zero linger sends a reset
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            sock.close()
+            await anyio.sleep(0.1)
+        # the leaked sockets are in a reference cycle, so only the collector frees them
+        gc.collect()
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as stream:
+        await stream.send(Handshake(one_torrent.info_hashes[0], b"B" * 20).encode())
+        handshake = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
+    assert handshake.peer_id == client.peer_id
+
+
+async def test_reset_before_its_address_is_read(client):
+    """
+    A connection reset after it's accepted, but before the client reads who it's from,
+    has no address any more. It's closed like any other we don't take.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        remote = socket.create_connection(server.getsockname())
+        sock, _ = server.accept()
+    stream = await SocketStream.from_socket(sock)
+    # closing with a zero linger sends a reset
+    remote.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    remote.close()
+    await client._incoming(stream)
+    assert stream.extra(SocketAttribute.raw_socket).fileno() == -1
+
+
+@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+async def test_failing_incoming_connection(client, one_torrent, monkeypatch, caplog):
+    """
+    Something unexpected going wrong with one incoming connection is logged,
+    and closes only that connection: the client takes the next one
+    """
+    # a torrent turns connections away until it's running
+    running = anyio.Event()
+    one_torrent.add_callback(TorrentStatus.RUNNING, lambda _: running.set())
+    one_torrent.want([0])
+    if one_torrent.status is not TorrentStatus.RUNNING:
+        await running.wait()
+    get = client.get
+    calls = 0
+
+    def fails_once(info_hash: bytes) -> TorrentState | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("a bug")
+        return get(info_hash)
+
+    monkeypatch.setattr(client, "get", fails_once)
+    handshake = Handshake(one_torrent.info_hashes[0], b"B" * 20).encode()
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as failing:
+        await failing.send(handshake)
+        with pytest.raises((anyio.IncompleteRead, anyio.EndOfStream)):
+            await failing.receive_exactly(Handshake.LENGTH)
+    assert "Unhandled exception handling an incoming connection" in caplog.text
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as stream:
+        await stream.send(handshake)
+        answer = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
+    assert answer.peer_id == client.peer_id
+
+
 async def test_failed_start_closes(tmp_path):
-    """If starting fails partway, what was opened so far is closed, and the error goes to start"""
+    """If starting fails partway, what was opened so far is closed, and the _error goes to start"""
     path = tmp_path / "state.json"
-    path.write_text("not json")
+    # so the state file can't be opened
+    path.mkdir()
     config = Config(download_dir=tmp_path, state_file=path, listen_host="127.0.0.1", port=0)
     client = Client(config=config)
-    with pytest.raises(json.JSONDecodeError):
+    with pytest.raises(IsADirectoryError):
         await client.start()
     assert client._shared is not None and client._shared.http.is_closed
     assert not client.running

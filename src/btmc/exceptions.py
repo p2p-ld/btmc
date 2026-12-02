@@ -1,12 +1,47 @@
-class PeerError(Exception):
+class BtmcError(Exception):
+    """Something btmc raises on purpose"""
+
+
+class ClientError(BtmcError):
+    """Something went wrong with a :class:`.Client`"""
+
+
+class TorrentError(BtmcError):
+    """Something went wrong with a :class:`.TorrentState`"""
+
+
+class TorrentStopped(TorrentError):
+    """
+    The torrent was stopped before the pieces being waited for arrived,
+    with :meth:`.TorrentState.stop`, by being removed, or by its client stopping
+    """
+
+
+class TorrentErrored(TorrentError):
+    """
+    Something went wrong with the torrent, which is the ``__cause__``.
+    Usually it stopped, :attr:`.TorrentStatus.ERRORED`, which :meth:`.TorrentState.run` raises,
+    and so does any fetch that was waiting on it.
+    """
+
+
+class PieceMissing(TorrentError, LookupError):
+    """A piece being waited for wasn't there when the wait ended, see :meth:`.PiecePicker.wait`"""
+
+
+class SwarmError(BtmcError):
+    """Something went wrong with a :class:`.Swarm`"""
+
+
+class PeerError(BtmcError):
     """The peer broke the protocol"""
 
 
-class MalformedMessage(PeerError):
+class MalformedMessage(PeerError, ValueError):
     """The peer sent a message whose length is wrong for its kind, which no working client does"""
 
 
-class TrackerError(Exception):
+class TrackerError(BtmcError):
     """The tracker didn't answer, refused, or sent something we can't use"""
 
 

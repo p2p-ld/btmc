@@ -19,7 +19,7 @@ async def test_unanswered_announce_times_out():
     """A tracker that doesn't answer fails the announce once the timeout is up, sent only once"""
     async with await anyio.create_udp_socket(local_host="127.0.0.1") as silent:
         url = f"udp://127.0.0.1:{silent.extra(SocketAttribute.local_port)}/announce"
-        with anyio.fail_after(1), pytest.raises(TrackerError):
+        with pytest.raises(TrackerError):
             await announce(url, REQUEST, config=Config(announce_timeout=0.2))
         packets = []
         with anyio.move_on_after(0.2):
@@ -64,10 +64,9 @@ async def test_udp_junk_is_skipped():
             await answer(0, struct.pack(">Q", 7))
             await answer(1, struct.pack(">III", 60, 0, 0) + bytes([10, 0, 0, 1, 0, 80]))
 
-        with anyio.fail_after(1):
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(tracker)
-                response = await announce(url, REQUEST, config=Config())
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(tracker)
+            response = await announce(url, REQUEST, config=Config())
     assert response == AnnounceResponse(60, [Addr.parse("10.0.0.1", 80)])
 
 

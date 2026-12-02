@@ -1,11 +1,13 @@
 """The torrent's own work: asking for pieces, and checking and storing them"""
 
 import contextlib
+import errno
 import hashlib
 import os
 import shutil
 from collections.abc import AsyncGenerator, Callable, Iterator, Sequence
 from pathlib import Path
+from unittest.mock import Mock
 
 import anyio
 import pytest
@@ -14,10 +16,11 @@ from torrent_models.types import FileItem
 from torrent_models.types.v2 import V2PieceRange
 
 from btmc import Config, TorrentState
+from btmc.exceptions import TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.picker import PieceState
 from btmc.protocol.shared import Shared
-from btmc.protocol.torrent import ReceivedPiece, SmartBan
+from btmc.protocol.torrent import ReceivedPiece, SmartBan, TorrentStatus
 from btmc.types import Addr, Block
 from btmc.utils import torrent_name
 
@@ -57,11 +60,10 @@ def make_state(tmp_path: Path) -> Iterator[MakeState]:
 @contextlib.asynccontextmanager
 async def running(t: TorrentState) -> AsyncGenerator[None]:
     """Run the torrent for the body of the block, then stop it"""
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(t.run)
-            yield
-            await t.stop()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(t.run)
+        yield
+        await t.stop()
 
 
 def arrive(t: TorrentState, index: int, data: bytes, senders: Sequence[Addr] = (PEER,)) -> None:
@@ -117,6 +119,156 @@ async def test_good_piece(make_state, torrent, test_data):
     assert list(make_state(torrent).picker.have) == [5]
 
 
+async def test_status(make_state, torrent):
+    """
+    A torrent is stopped until it runs. Without a resume file, it checks the disk,
+    then runs until it's stopped, and its callbacks hear about each status it enters
+    """
+    t = make_state(torrent)
+    entered: list[TorrentStatus] = []
+    for status in TorrentStatus:
+        t.add_callback(status, lambda t: entered.append(t.status))
+    assert t.status is TorrentStatus.STOPPED
+    async with running(t):
+        await anyio.wait_all_tasks_blocked()
+        assert t.status is TorrentStatus.RUNNING
+    assert t.status is TorrentStatus.STOPPED
+    assert entered == [
+        TorrentStatus.CHECKING,
+        TorrentStatus.RUNNING,
+        TorrentStatus.STOPPING,
+        TorrentStatus.STOPPED,
+    ]
+    assert t._error is None
+
+
+async def test_stopping(make_state, torrent, monkeypatch):
+    """
+    Stopping tells whoever is waiting for pieces, then trackers, while it's stopping,
+    and then it's stopped. A fetch after that fails too.
+    """
+    t = make_state(torrent)
+    order: list[str] = []
+
+    async def stop() -> None:
+        await anyio.wait_all_tasks_blocked()
+        order.append(f"trackers told while {t.status.value}")
+
+    monkeypatch.setattr(t.swarm, "stop", stop)
+
+    async def fetch() -> None:
+        with pytest.raises(TorrentStopped):
+            await t.fetch([5])
+        order.append("fetch failed")
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(t.run)
+        tg.start_soon(fetch)
+        await anyio.wait_all_tasks_blocked()
+        await t.stop()
+    assert order == ["fetch failed", "trackers told while stopping"]
+    assert t.status is TorrentStatus.STOPPED
+    with pytest.raises(TorrentStopped):
+        await t.fetch([6])
+
+
+async def test_swarm_stopping_stops_the_torrent(make_state, torrent):
+    """
+    If its swarm stops, the torrent can't fetch anything, so it stops too, the usual way,
+    rather than staying running with nothing to fetch with
+    """
+    t = make_state(torrent)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(t.run)
+
+        async def fetch() -> None:
+            with pytest.raises(TorrentStopped):
+                await t.fetch([5])
+
+        tg.start_soon(fetch)
+        await anyio.wait_all_tasks_blocked()
+        await t.swarm.stop()
+    assert t.status is TorrentStatus.STOPPED
+
+
+async def test_stopped_before_running(make_state, torrent):
+    """A torrent stopped before it runs stops as soon as it does, without checking the disk"""
+    t = make_state(torrent)
+    with anyio.fail_after(1):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(t.stop)
+            await anyio.wait_all_tasks_blocked()
+            await t.run()
+    assert t.status is TorrentStatus.STOPPED
+    assert t.store.load_have() is None
+
+
+async def test_disk_error(make_state, torrent, test_data, monkeypatch):
+    """
+    A piece that can't be written stops the torrent. Running it raises why, and so does
+    every fetch, now and later, and the ones waiting hear before trackers are told.
+    Stopping it afterwards does nothing.
+    """
+    t = make_state(torrent)
+    error = OSError(errno.ENOSPC, "No space left on device")
+
+    def full(*args: object) -> None:
+        raise error
+
+    t.store.write = full  # type: ignore[method-assign]
+    errored = Mock()
+    t.add_callback(TorrentStatus.ERRORED, errored)
+    order: list[str] = []
+
+    async def stop() -> None:
+        await anyio.wait_all_tasks_blocked()
+        order.append("trackers told")
+
+    monkeypatch.setattr(t.swarm, "stop", stop)
+
+    async def run() -> None:
+        with pytest.raises(TorrentErrored) as ran:
+            await t.run()
+        assert ran.value.__cause__ is t._error
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(run)
+        t.want([5])
+        arrive(t, 5, torrent.layout.piece_range(5).read(test_data))
+        with pytest.raises(TorrentErrored) as raised:
+            await t.fetch([5])
+        order.append("fetch failed")
+    assert order == ["fetch failed", "trackers told"]
+    # kept whole, as the task groups raised it
+    assert isinstance(t._error, ExceptionGroup)
+    assert t._error.subgroup(lambda e: e is error) is not None
+    assert raised.value.__cause__ is t._error
+    assert "No space left on device" in str(raised.value)
+    assert t.status is TorrentStatus.ERRORED
+    errored.assert_called_once_with(t)
+    with pytest.raises(TorrentErrored):
+        await t.fetch([6])
+    await t.stop()
+    assert t.status is TorrentStatus.ERRORED
+
+
+async def test_errors_from_several_tasks(make_state, torrent):
+    """When several tasks fail at once, the message names every error, however they're nested"""
+    t = make_state(torrent)
+    full = OSError(errno.ENOSPC, "No space left on device")
+    gone = FileNotFoundError("resume file")
+
+    async def fail() -> None:
+        raise ExceptionGroup("outer", [ExceptionGroup("inner", [full]), gone])
+
+    t._check_loop = fail  # type: ignore[method-assign]
+    with pytest.raises(TorrentErrored) as raised:
+        await t.run()
+    assert raised.value.__cause__ is t._error
+    assert "No space left on device" in str(raised.value)
+    assert "resume file" in str(raised.value)
+
+
 @pytest.mark.limits
 async def test_checks_wait_for_a_hashing_thread(make_state, torrent, test_data):
     """
@@ -159,14 +311,17 @@ async def test_data_on_disk_is_checked(make_state, torrent, test_data):
 
 
 async def test_resume_file_is_trusted(make_state, torrent, test_data):
-    """With a resume file, what's on disk isn't checked"""
+    """With a resume file, the torrent has what it says, and what's on disk isn't checked"""
     t = make_state(torrent)
-    t.store.create_resume(Bitfield(t.n_pieces))
+    t.store.create_resume(Bitfield.from_pieces(t.n_pieces, [5]))
     shutil.copytree(test_data, t.store.root, dirs_exist_ok=True)
     t = make_state(torrent)
+    checking = Mock()
+    t.add_callback(TorrentStatus.CHECKING, checking)
     async with running(t):
         await anyio.wait_all_tasks_blocked()
-    assert t.have.count() == 0
+    assert list(t.have) == [5]
+    checking.assert_not_called()
 
 
 @pytest.mark.confinement

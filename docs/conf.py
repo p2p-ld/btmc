@@ -21,6 +21,7 @@ extensions = [
     "sphinx.ext.autodoc",
     "sphinx.ext.intersphinx",
     "sphinx.ext.viewcode",
+    "sphinx.ext.inheritance_diagram",
     "sphinx_click",
     "sphinx_design",
     "myst_parser",
@@ -71,3 +72,9 @@ todo_link_only = True
 # myst
 myst_heading_anchors = 3
 myst_enable_extensions = ["attrs_block"]
+
+# inheritance diagrams
+inheritance_graph_attrs = {"rankdir": "TB"}
+# the background is transparent, so black arrows would vanish in the dark theme
+inheritance_edge_attrs = {"color": "gray50"}
+graphviz_output_format = "svg"

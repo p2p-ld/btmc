@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import logging
 import shutil
 import weakref
 import zipfile
@@ -32,12 +31,11 @@ from torrent_models import Torrent
 from btmc.config import Config
 from btmc.files.zip import TorrentZip, ZipMember
 from btmc.fsspec.registry import TorrentRegistry
+from btmc.logging import BtmcLogger, init_logger
 from btmc.protocol.client import Client
 from btmc.protocol.torrent import TorrentState
 from btmc.types import AnyAddr, PieceIndex, parse_addr
 from btmc.utils import torrent_name
-
-log = logging.getLogger(__name__)
 
 ZIP_DIR_SUFFIX = ".d"
 """Added to a zip's name to name the directory of what's in it"""
@@ -138,7 +136,8 @@ class TorrentFileSystem(AsyncFileSystem):
         if download_dir is not None:
             config = dataclasses.replace(config, download_dir=Path(download_dir).expanduser())
         self.config = config
-        self.registry = TorrentRegistry(torrent_dirs, torrents, config.torrent_limits)
+        self._log = init_logger("fsspec.filesystem", config)
+        self.registry = TorrentRegistry(torrent_dirs, torrents, config)
         self.zips = list(zips)
         self.trackers = trackers
         self.peers = [parse_addr(p) for p in peers]
@@ -352,7 +351,7 @@ class TorrentFileSystem(AsyncFileSystem):
     def _tree(self, torrent: Torrent[Any]) -> _Tree:
         name = torrent_name(torrent)
         if name not in self._trees:
-            self._trees[name] = _Tree.from_torrent(torrent, self.zips)
+            self._trees[name] = _Tree.from_torrent(torrent, self.zips, self._log)
         return self._trees[name]
 
     def _locate(self, path: str) -> _Location | _InZip:
@@ -386,7 +385,7 @@ class TorrentFileSystem(AsyncFileSystem):
         if key not in self._zip_dirs:
             zip_path = self._tree(torrent).zip_dirs[path]
             zip = TorrentZip(await self.get_client(), await self.torrent_state(torrent), zip_path)
-            tree = _Tree.from_zip(await zip.open(), zip_path)
+            tree = _Tree.from_zip(await zip.open(), zip_path, self._log)
             # if two tasks read the index at once, keep the first
             self._zip_dirs.setdefault(key, _ZipDir(path, zip, tree))
         return self._zip_dirs[key]
@@ -466,11 +465,12 @@ class _Tree:
     """path -> the pieces of the file there, worked out the first time they're needed"""
 
     @classmethod
-    def from_torrent(cls, torrent: Torrent[Any], zips: Sequence[str]) -> _Tree:
+    def from_torrent(cls, torrent: Torrent[Any], zips: Sequence[str], log: BtmcLogger) -> _Tree:
         """
         Args:
             torrent: the torrent
             zips: patterns of paths of files to show a directory of what's in them for
+            log: where to say which zips can't be shown
         """
         tree = cls()
         for f in torrent.files:
@@ -487,10 +487,11 @@ class _Tree:
         return tree
 
     @classmethod
-    def from_zip(cls, zf: zipfile.ZipFile, name: str) -> _Tree:
+    def from_zip(cls, zf: zipfile.ZipFile, name: str, log: BtmcLogger) -> _Tree:
         """
         The members of a zip. Their names come from whoever made the zip,
-        so ones that would leave the directory, or clash with another, are left out.
+        so ones that would leave the directory, or clash with another, are left out,
+        and logged to ``log``.
         """
         tree = cls()
         for info in zf.infolist():
