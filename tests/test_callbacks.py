@@ -1,18 +1,39 @@
 import logging
+from enum import Enum
 from typing import Literal
 from unittest.mock import Mock
 
 import pytest
 
 from btmc.callbacks import CallbackMixin
+from btmc.logging import BtmcLogger
 
 type Event = Literal["a", "b"]
 
 
 class Thing(CallbackMixin[Event, [int]]):
     def __init__(self) -> None:
-        self._log = logging.getLogger("test.callbacks")
-        super().__init__(["a", "b"])
+        self._log = BtmcLogger(logging.getLogger("test.callbacks"))
+        super().__init__(Event)
+
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+
+class EnumThing(CallbackMixin[Color, [int]]):
+    def __init__(self) -> None:
+        self._log = BtmcLogger(logging.getLogger("test.callbacks"))
+        super().__init__(Color)
+
+
+@pytest.mark.parametrize(
+    ("cls", "events"), [(Thing, {"a", "b"}), (EnumThing, {Color.RED, Color.BLUE})]
+)
+def test_events(cls: type[Thing | EnumThing], events: set):
+    """The events can be given as a Literal alias or an Enum"""
+    assert set(cls()._callbacks) == events
 
 
 def test_called_per_event():
