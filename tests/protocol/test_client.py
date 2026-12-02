@@ -7,7 +7,7 @@ import struct
 import warnings
 from collections import Counter, defaultdict
 from ipaddress import ip_network
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
@@ -15,8 +15,8 @@ from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteStream
 
 from btmc import Client, Config, TorrentState
-from btmc.config import ClientConfig, Connections, PathConfig, PeerConfig
-from btmc.exceptions import TorrentErrored, TorrentStopped
+from btmc.config import ClientConfig, Connections, PathConfig, PeerConfig, TorrentConfig
+from btmc.exceptions import ClientError, TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Handshake
 from btmc.protocol.shared import BanReason
 from btmc.protocol.torrent import TorrentStatus

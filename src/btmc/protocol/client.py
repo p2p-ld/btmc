@@ -16,7 +16,7 @@ from torrent_models import Torrent
 
 from btmc.callbacks import CallbackMixin
 from btmc.config import Config
-from btmc.exceptions import RESOURCE_ERRORS, PeerError
+from btmc.exceptions import RESOURCE_ERRORS, ClientError, PeerError
 from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.peer import CONNECTION_ERRORS
@@ -287,10 +287,10 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         A connection that fails as it's accepted, like one reset as soon as it's made,
         is skipped. When we're out of what connections need, like file descriptors,
         we wait before accepting more with a growing delay
-        see :attr:`.ClientConfig.resource_backoff`.
+        see :attr:`.ClientConfig.accept_backoff`.
         """
         config = self.config.client
-        delay = config.resource_backoff
+        delay = config.accept_backoff
         while True:
             try:
                 await tg.start(self._incoming, listener)
@@ -300,9 +300,9 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                     continue
                 self._log.warning("couldn't accept a connection, waiting %gs: %r", delay, e)
                 await anyio.sleep(delay)
-                delay = min(delay * 2, config.max_resource_backoff)
+                delay = min(delay * 2, config.max_accept_backoff)
             else:
-                delay = config.resource_backoff
+                delay = config.accept_backoff
 
     async def _incoming(
         self, listener: SocketListener, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
