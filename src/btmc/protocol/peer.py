@@ -11,7 +11,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStre
 from torrent_models.types.v2 import BLOCK_SIZE
 
 from btmc.callbacks import CallbackMixin
-from btmc.exceptions import MalformedMessage, PeerError
+from btmc.exceptions import RESOURCE_ERRORS, MalformedMessage, PeerError
 from btmc.logging import init_logger
 from btmc.protocol.messages import (
     Bitfield,
@@ -32,15 +32,17 @@ from btmc.protocol.messages import (
 from btmc.protocol.shared import Shared
 from btmc.types import Addr, Block
 
-PEER_ERRORS = (
-    OSError,
+CONNECTION_ERRORS = (
     anyio.EndOfStream,
     anyio.IncompleteRead,
     anyio.BrokenResourceError,
     anyio.ClosedResourceError,
-    PeerError,
 )
-"""What ends a connection to a peer"""
+"""
+What an open connection raises when it ends: the other end closed it (``EndOfStream``,
+or ``IncompleteRead`` partway through a read), it broke (``BrokenResourceError``,
+from the socket's ``OSError``), or we closed it (``ClosedResourceError``)
+"""
 
 
 class CloseReason(StrEnum):
@@ -55,12 +57,20 @@ class CloseReason(StrEnum):
     IDLE = "idle"
     BANNED = "banned"
     NEEDED_ELSEWHERE = "connection needed by another torrent"
+    OUT_OF_RESOURCES = "out of resources, like file descriptors, to connect"
     STOPPING = "stopping"
+    UNHANDLED_ERROR = "something went wrong on our side"
+    """The connection stopped running without saying why, from an error nothing handled"""
 
     @property
     def penalize(self) -> bool:
         """Whether it's the peer's fault, so we wait longer before retrying it"""
-        return self not in (CloseReason.NEEDED_ELSEWHERE, CloseReason.STOPPING)
+        return self not in (
+            CloseReason.NEEDED_ELSEWHERE,
+            CloseReason.OUT_OF_RESOURCES,
+            CloseReason.STOPPING,
+            CloseReason.UNHANDLED_ERROR,
+        )
 
     @property
     def ban(self) -> bool:
@@ -249,16 +259,22 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                             tg.start_soon(self._timeout_loop)
                             await self._receive_loop(connection)
                             tg.cancel_scope.cancel()
-        except PEER_ERRORS:
-            # the loops handle their own errors, so this is from connecting
-            self._log.exception("Error establishing connection")
-            self.close(CloseReason.CONNECT_FAILED)
+        except OSError as e:
+            # anyio's connect_tcp raises its own OSError, from the one that stopped it
+            if isinstance(e.__cause__, OSError) and e.__cause__.errno in RESOURCE_ERRORS:
+                self._log.warning("couldn't connect: %r", e.__cause__)
+                self.close(CloseReason.OUT_OF_RESOURCES)
+            else:
+                self._log.exception("Error establishing connection")
+                self.close(CloseReason.CONNECT_FAILED)
         except anyio.get_cancelled_exc_class():
             self.close(CloseReason.STOPPING)
             raise
         finally:
             self.status = PeerStatus.STOPPING
-            self.close(CloseReason.CONNECTION_LOST)
+            # every way of ending gives a reason, except an error nothing handled,
+            # which goes on to whoever runs the peer
+            self.close(CloseReason.UNHANDLED_ERROR)
             try:
                 # last, because awaiting raises again if we're being cancelled
                 if connection is not None:
@@ -304,7 +320,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         except PeerError:
             self._log.exception("Peer Error!")
             self.close(CloseReason.PROTOCOL_ERROR)
-        except PEER_ERRORS:
+        except CONNECTION_ERRORS:
             self._log.exception("Connection Lost!")
             self.close(CloseReason.CONNECTION_LOST)
 
@@ -322,7 +338,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
                 await connection.send(data + self._take_queued(outgoing))
-        except PEER_ERRORS:
+        except CONNECTION_ERRORS:
             self._log.exception("Exception in send loop")
             self.close(CloseReason.CONNECTION_LOST)
         finally:

@@ -195,7 +195,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         Take an incoming connection, whose handshake was read already.
         False if we don't want it. Raises PeerError if we can't accept the handshake.
         """
-        if not self._should_connect(addr):
+        if not self._should_connect(addr, incoming=True):
             return False
         now = anyio.current_time()
         self._start_peer(
@@ -210,7 +210,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
     def _connect(self, now: float) -> None:
         """Connect to the candidates that are ready, while we want more connections"""
         for addr, info_hash in self._ready_candidates(now):
-            if self._should_connect(addr):
+            if self._should_connect(addr, incoming=False):
                 self._start_peer(Peer(addr, info_hash, self.n_pieces, self.shared, now))
 
     def _give_up_connections(self) -> None:
@@ -261,9 +261,14 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         if peer.close_reason is not None and peer.close_reason.ban:
             self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
         candidate = self._candidates.get(peer.addr)
-        if candidate is None or not peer.penalize:
+        if candidate is None:
             return
-        if peer.received:
+        if peer.close_reason is CloseReason.OUT_OF_RESOURCES:
+            # not the peer's fault, but trying it again at once would fail the same way
+            candidate.retry_at = now + self.config.swarm.retry
+        elif not peer.penalize:
+            return
+        elif peer.received:
             candidate.failures = 0
             candidate.retry_at = now + self.config.swarm.retry
         else:
@@ -287,13 +292,32 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             connect.append((addr, c.info_hashes[c.failures % len(c.info_hashes)]))
         return connect
 
-    def _should_connect(self, addr: Addr) -> bool:
-        """Whether to open a connection with a peer, whichever side starts it"""
-        max_peers = self.config.peers.connections.torrent
+    def _should_connect(self, addr: Addr, *, incoming: bool) -> bool:
+        """
+        Whether to have a connection with a peer.
+
+        Considers:
+        - if we want any pieces
+        - the per-torrent connection limits
+        - per-IP connection limits
+        - whether we are already connected to this address
+        - whether the IP is banned.
+
+        For outgoing connections, we use the client connection limiter as a queue,
+        so we ignore the connection limiter when considering if we should connect.
+        An incoming one is open already, so it needs a place now,
+        and shouldn't hold an idle connection while it waits.
+        So if incoming is ``True``, then we only should only promote the currently-open
+        handshaking connection to a peer connection if we have room for it,
+        otherwise we should drop it.
+        """
+        limit = self.config.peers.connections
         return (
             self._tg is not None
             and self.picker.n_wanted > 0
-            and (max_peers is None or len(self.peers) < max_peers)
+            and (limit.torrent is None or len(self.peers) < limit.torrent)
+            and (limit.ip is None or sum(a.ip == addr.ip for a in self.peers) < limit.ip)
+            and (not incoming or self.shared.connections.available_tokens > 0)
             and addr not in self.peers
             and not self.shared.is_banned(addr)
         )

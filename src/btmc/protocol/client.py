@@ -16,10 +16,10 @@ from torrent_models import Torrent
 
 from btmc.callbacks import CallbackMixin
 from btmc.config import Config
-from btmc.exceptions import RESOURCE_ERRORS
+from btmc.exceptions import RESOURCE_ERRORS, PeerError
 from btmc.logging import init_logger
 from btmc.protocol.messages import Bitfield, Handshake
-from btmc.protocol.peer import PEER_ERRORS
+from btmc.protocol.peer import CONNECTION_ERRORS
 from btmc.protocol.shared import Shared
 from btmc.protocol.torrent import TorrentState
 from btmc.types import Addr, AnyAddr, PieceIndex
@@ -343,7 +343,8 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                     handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
                 t = self.get(handshake.info_hash)
                 accepted = t is not None and t.accept_connection(connection, addr, handshake)
-            except PEER_ERRORS as e:
+            # the connection ending, the handshake timing out, or a bad handshake
+            except (*CONNECTION_ERRORS, TimeoutError, PeerError) as e:
                 self._log.debug("incoming connection failed: %r", e)
             except Exception:
                 # one connection going wrong closes only it, in the finally, never the client
