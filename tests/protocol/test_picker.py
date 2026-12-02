@@ -253,12 +253,11 @@ async def test_found_on_disk(picker):
 
 async def test_found_doesnt_strand_waiters_for_wanted(picker):
     """Finding pieces when nothing is wanted doesn't lose whoever's waiting for a want"""
-    with anyio.fail_after(1):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(picker.wait_for_wanted)
-            await anyio.wait_all_tasks_blocked()
-            picker.found([5])
-            picker.want([6])
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(picker.wait_for_wanted)
+        await anyio.wait_all_tasks_blocked()
+        picker.found([5])
+        picker.want([6])
 
 
 async def test_wait(picker):

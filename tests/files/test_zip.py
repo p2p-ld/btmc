@@ -38,9 +38,8 @@ async def test_zip_lines(client, seeded, test_data):
 async def test_zip_cancel_while_fetching(client, one_torrent):
     """Cancelling a read that's waiting in a worker thread for pieces that never come stops it"""
     tzip = TorrentZip(client, one_torrent, "archive.zip")
-    with anyio.fail_after(5):
-        with anyio.move_on_after(0.2) as scope:
-            await tzip.namelist()
+    with anyio.move_on_after(0.2) as scope:
+        await tzip.namelist()
     assert scope.cancelled_caught
     assert one_torrent.have.count() == 0
 
@@ -91,8 +90,7 @@ async def test_zip_members_read_independently(torrent, test_data):
         async with anyio.create_task_group() as tg:
             tg.start_soon(waiting.read, 0, 1000)
             await client.holding.wait()
-            with anyio.fail_after(2):
-                assert await other.read(0, 1000) == expected
+            assert await other.read(0, 1000) == expected
             client.let_go.set()
     finally:
         waiting.close()
