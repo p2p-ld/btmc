@@ -1,4 +1,5 @@
 import dataclasses
+import sys
 from ipaddress import ip_network
 from pathlib import Path
 
@@ -74,6 +75,38 @@ def test_ip_blocklist(tmp_path: Path):
     assert blocklist == [ip_network("10.0.0.0/8"), ip_network("fd00::/8")]
     with pytest.raises(ValueError):
         ClientConfig(ip_blocklist=["10.0.0.1/8"])  # type: ignore[list-item]
+
+
+@pytest.mark.parametrize(
+    ("files", "configured", "connections"),
+    [
+        (256, 200, 200),
+        (200, 200, 180),
+        (256, None, 236),
+        ("unlimited", None, None),
+    ],
+    ids=["fits", "too many", "no limit with a file limit", "unlimited"],
+)
+@pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to read on Windows")
+@pytest.mark.limits
+def test_connections_fit_in_open_files(
+    monkeypatch: pytest.MonkeyPatch,
+    recwarn: pytest.WarningsRecorder,
+    files: int | str,
+    configured: int | None,
+    connections: int | None,
+):
+    """
+    Connections, with the incoming ones waiting for their handshake, are capped
+    to the files the process can have open, warning that the setting is too high
+    """
+    import resource
+
+    limit = resource.RLIM_INFINITY if files == "unlimited" else files
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (limit, resource.RLIM_INFINITY))
+    config = PeerConfig(connections=Connections(client=configured))
+    assert config.connections.client == connections
+    assert len(recwarn) == (connections != configured)
 
 
 @pytest.mark.limits
