@@ -1,7 +1,9 @@
 import dataclasses
 import ipaddress
 import os
+import sys
 import tomllib
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network
@@ -10,6 +12,9 @@ from typing import Any, Self
 
 import platformdirs
 from torrent_models import LoadLimits
+
+if sys.platform != "win32":
+    import resource
 
 CONFIG_FILE = "btmc.toml"
 """Where :meth:`.Config.from_toml` looks by default, in the current directory"""
@@ -49,8 +54,10 @@ class Connections:
 
     client: int | None = 200
     """
-    Across all torrents. Lowered when it starts, if the process can't open that many files,
-    like libtorrent does (not on Windows).
+    Across all torrents. Lowered with a warning if, with the incoming connections waiting
+    for a handshake, it's more than the process can have files open (not on Windows).
+    Running out of file descriptors anyway, with other files open, is waited out
+    where it happens.
     """
     torrent: int | None = 30
     """In each torrent"""
@@ -77,12 +84,13 @@ class ClientConfig:
     """Address to take incoming connections on. ``None`` doesn't listen."""
     port: int = 6881
     """Port to listen on, or 0 for any free port. It's also the port we announce."""
-    accept_backoff: float = 0.1
+    resource_backoff: float = 0.1
     """
-    How long to stop taking connections when we're out of what they need,
-    like file descriptors, doubled each time in a row until one is accepted
+    How long to wait when we're out of something, like file descriptors, before trying
+    again, doubled each time in a row: to accept a connection, or to read or write
+    a torrent's files. It frees up as connections close.
     """
-    max_accept_backoff: float = 10
+    max_resource_backoff: float = 10
     ip_blocklist: list[IPv4Network | IPv6Network] = dataclasses.field(
         default_factory=lambda: [ipaddress.ip_network(net) for net in DEFAULT_IP_BLOCKLIST]
     )
@@ -205,6 +213,25 @@ class PeerConfig:
     def __post_init__(self) -> None:
         if isinstance(self.connections, dict):
             self.connections = Connections(**self.connections)
+        self._clamp_connections()
+
+    def _clamp_connections(self) -> None:
+        """
+        Ensure that the max connections are below the allowed open files by the OS.
+        If they are above it, clamp to max_open - max_handshaking
+        """
+        if sys.platform != "win32":
+            files, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if files != resource.RLIM_INFINITY:
+                most = max(1, files - self.max_handshaking)
+                client = self.connections.client
+                if client is None or client > most:
+                    warnings.warn(
+                        f"connections.client is {client}, but only {files} files can be open, "
+                        f"the value has been clamped to {most}",
+                        stacklevel=4,
+                    )
+                    self.connections = dataclasses.replace(self.connections, client=most)
 
 
 @dataclass
