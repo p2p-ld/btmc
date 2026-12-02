@@ -41,12 +41,24 @@ class LogLevel(StrEnum):
 
 @dataclass
 class Connections:
-    """Peer connections open at once. ``None`` is no limit."""
+    """
+    Peer connections open at once, once their handshake is read. ``None`` is no limit.
+    Incoming connections waiting for a handshake are limited by
+    :attr:`.PeerConfig.max_handshaking` instead.
+    """
 
     client: int | None = 200
-    """Across all torrents"""
+    """
+    Across all torrents. Lowered when it starts, if the process can't open that many files,
+    like libtorrent does (not on Windows).
+    """
     torrent: int | None = 30
     """In each torrent"""
+    ip: int | None = 2
+    """
+    From each IP address, in each torrent. More than one, since peers behind a VPN or NAT
+    can share an address.
+    """
 
 
 @dataclass
@@ -65,6 +77,12 @@ class ClientConfig:
     """Address to take incoming connections on. ``None`` doesn't listen."""
     port: int = 6881
     """Port to listen on, or 0 for any free port. It's also the port we announce."""
+    accept_backoff: float = 0.1
+    """
+    How long to stop taking connections when we're out of what they need,
+    like file descriptors, doubled each time in a row until one is accepted
+    """
+    max_accept_backoff: float = 10
     ip_blocklist: list[IPv4Network | IPv6Network] = dataclasses.field(
         default_factory=lambda: [ipaddress.ip_network(net) for net in DEFAULT_IP_BLOCKLIST]
     )
@@ -176,6 +194,13 @@ class PeerConfig:
     pipeline_depth: int = 32
     """Requests in flight per peer, in 16 KiB blocks"""
     connections: Connections = dataclasses.field(default_factory=Connections)
+    max_handshaking: int = 20
+    """
+    Incoming connections waiting for their handshake, across all torrents.
+    While this many are, no more are accepted: they wait to be, queued by the system.
+    Kept apart from :attr:`.connections`, so connections that never send a handshake
+    can't take places from peers that do.
+    """
 
     def __post_init__(self) -> None:
         if isinstance(self.connections, dict):
