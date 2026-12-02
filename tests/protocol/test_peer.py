@@ -8,6 +8,7 @@ import pytest
 from anyio.streams.buffered import BufferedByteStream
 
 from btmc import Config, Peer
+from btmc.config import Connections, PeerConfig
 from btmc.exceptions import MalformedMessage, PeerError
 from btmc.protocol.messages import (
     Bitfield,
@@ -159,7 +160,7 @@ async def test_close(peers: Peers):
 
 async def test_close_while_waiting_for_a_place(peers: Peers):
     """Closing a peer stops it running, even while it's waiting for a place in the limit"""
-    peer = peers.new(config=Config(max_connections=1))
+    peer = peers.new(config=Config(peers=PeerConfig(connections=Connections(client=1))))
     async with peer.shared.connections, anyio.create_task_group() as tg:
         tg.start_soon(peer.run)
         await anyio.wait_all_tasks_blocked()
@@ -333,7 +334,7 @@ def test_incoming_from_ourselves(make_pipe: MakePipe):
 
 async def test_keepalive(peers: Peers):
     """Keepalives are sent when there's been nothing else to send for a while"""
-    peer, remote = peers.linked(config=Config(keepalive_interval=0.01))
+    peer, remote = peers.linked(config=Config(peers=PeerConfig(keepalive_interval=0.01)))
     async with running(peer):
         await remote.receive_exactly(Handshake.LENGTH)
         assert await remote.receive_exactly(4) == KeepAlive().encode()
@@ -342,7 +343,9 @@ async def test_keepalive(peers: Peers):
 @pytest.mark.limits
 async def test_times_out_on_its_own(peers: Peers):
     """A running peer closes itself when the peer goes quiet for too long"""
-    config = Config(connect_timeout=0, handshake_timeout=0.05, timeout_check_interval=0.01)
+    config = Config(
+        peers=PeerConfig(connect_timeout=0, handshake_timeout=0.05, timeout_check_interval=0.01)
+    )
     peer, _ = peers.linked(config=config)
     await peer.run()
     assert peer.close_reason is CloseReason.NO_HANDSHAKE
@@ -479,7 +482,7 @@ async def test_close_releases_requests(peers: Peers):
 @pytest.mark.limits
 def test_no_handshake(peers: Peers):
     peer = peers.new()
-    limit = CONFIG.connect_timeout + CONFIG.handshake_timeout
+    limit = CONFIG.peers.connect_timeout + CONFIG.peers.handshake_timeout
     peer._check_timeouts(limit)
     assert not peer.closed
     peer._check_timeouts(limit + 1)
@@ -495,17 +498,17 @@ async def test_requests_time_out(peers: Peers):
         peer._check_timeouts(start)
         peer.send(Request(1, 0, 3))
         # a second inside the limit, since the clock's times don't add up exactly
-        peer._receive(Have(2), start + CONFIG.request_timeout - 1)
-        peer._check_timeouts(start + CONFIG.request_timeout - 1)
+        peer._receive(Have(2), start + CONFIG.peers.request_timeout - 1)
+        peer._check_timeouts(start + CONFIG.peers.request_timeout - 1)
         assert not peer.closed
-        peer._check_timeouts(start + CONFIG.request_timeout + 1)
+        peer._check_timeouts(start + CONFIG.peers.request_timeout + 1)
         assert peer.close_reason is CloseReason.REQUESTS_TIMED_OUT
 
 
 @pytest.mark.limits
 def test_idle(peers: Peers):
     peer = peers.new(incoming=True)
-    peer._check_timeouts(CONFIG.peer_idle_timeout)
+    peer._check_timeouts(CONFIG.peers.idle_timeout)
     assert not peer.closed
-    peer._check_timeouts(CONFIG.peer_idle_timeout + 1)
+    peer._check_timeouts(CONFIG.peers.idle_timeout + 1)
     assert peer.close_reason is CloseReason.IDLE

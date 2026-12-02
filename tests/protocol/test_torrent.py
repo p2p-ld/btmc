@@ -16,6 +16,7 @@ from torrent_models.types import FileItem
 from torrent_models.types.v2 import V2PieceRange
 
 from btmc import Config, TorrentState
+from btmc.config import TorrentConfig
 from btmc.exceptions import TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.picker import PieceState
@@ -275,7 +276,7 @@ async def test_checks_wait_for_a_hashing_thread(make_state, torrent, test_data):
     Checks take one of the hashing threads shared by every torrent,
     and pieces whose bits share a byte of the resume file are both saved
     """
-    t = make_state(torrent, Config(hash_threads=1))
+    t = make_state(torrent, Config(torrents=TorrentConfig(hash_threads=1)))
     async with running(t):
         t.want([5, 6])
         async with t.shared.hashing:

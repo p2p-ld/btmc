@@ -27,7 +27,7 @@ def main(ctx: click.Context, verbose: int) -> None:
     # progress, logs and status go to stderr, so what commands print to stdout can be piped
     console = Console(stderr=True)
     levels = [LogLevel.WARNING, LogLevel.INFO, LogLevel.DEBUG]
-    config = Config.from_toml(log_level_stderr=levels[min(verbose, len(levels) - 1)])
+    config = Config.from_toml(logging={"level_stderr": levels[min(verbose, len(levels) - 1)]})
     # sets up btmc's logging first, through the console the progress bars are drawn on
     init_logger("cli", config, console=console)
     ctx.obj = console

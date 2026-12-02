@@ -66,7 +66,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     so different jobs can share a client without coordinating.
 
     Args:
-        config: settings, including where torrents go, :attr:`.Config.download_dir`.
+        config: settings, including where torrents go, :attr:`.PathConfig.download_dir`.
             See :meth:`.Config.from_toml`
     """
 
@@ -128,18 +128,18 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             async with contextlib.AsyncExitStack() as stack:
                 # start listeners
                 http = await stack.enter_async_context(httpx.AsyncClient())
-                port = self.config.port
+                port = self.config.client.port
                 listener = None
-                if self.config.listen_host is not None:
+                if self.config.client.listen_host is not None:
                     listener = await anyio.create_tcp_listener(
-                        local_host=self.config.listen_host, local_port=port
+                        local_host=self.config.client.listen_host, local_port=port
                     )
                     stack.push_async_callback(listener.aclose)
                     port = listener.extra(SocketAttribute.local_port)
 
                 # create shared state
                 self._shared = Shared(self.config, self.peer_id, port=port, http=http)
-                state_file = self.config.state_file
+                state_file = self.config.paths.state_file
                 if state_file is not None:
                     await anyio.to_thread.run_sync(self._shared.load, state_file)
                     stack.push_async_callback(self._save_state, state_file)
@@ -211,7 +211,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         Args:
             torrent: the torrent
             root: download directory, defaults to a directory named by its info hash
-                in the config's :attr:`.Config.download_dir`
+                in the config's :attr:`.PathConfig.download_dir`
             trackers: tracker tiers to use instead of the torrent's own
             known_peers: peers to connect to without asking a tracker. Host names are looked up.
         """
@@ -222,7 +222,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         if existing is not None:
             return existing
         if root is None:
-            root = self.config.download_dir / torrent_name(torrent)
+            root = self.config.paths.download_dir / torrent_name(torrent)
         t = TorrentState(torrent, root, self._shared, trackers=trackers, known_peers=known_peers)
         self._torrents.add(t)
         for info_hash in t.info_hashes:
@@ -328,7 +328,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
             if self._shared.is_blocked(addr):
                 return
-            with anyio.fail_after(self.config.handshake_timeout):
+            with anyio.fail_after(self.config.peers.handshake_timeout):
                 handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
             t = self.get(handshake.info_hash)
             accepted = t is not None and t.accept_connection(connection, addr, handshake)

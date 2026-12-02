@@ -62,7 +62,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
     and writes the good ones to its :class:`.PieceStore`. When a piece fails,
     its :class:`.SmartBan` works out who sent bad data, and they're banned.
 
-    Which pieces we have is saved in a resume file in :attr:`.Config.state_dir`,
+    Which pieces we have is saved in a resume file in :attr:`.PathConfig.state_dir`,
     one for each directory the torrent is fetched into.
     If there's no resume file, whatever is already on disk, like files from another client,
     is checked before anything is fetched.
@@ -98,7 +98,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         self._log = init_logger("protocol.torrent", shared.config, self.name)
         super().__init__(TorrentStatus)
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
-        resume_path = shared.config.state_dir / "resume" / self.name / f"{root_key}.have"
+        resume_path = shared.config.paths.state_dir / "resume" / self.name / f"{root_key}.have"
         self.store = PieceStore(root, self.n_pieces, resume_path)
         self.smart_ban = SmartBan()
         self._blocks: dict[PieceIndex, dict[BlockOffset, tuple[bytes, Addr]]] = {}

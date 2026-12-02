@@ -92,7 +92,7 @@ class TorrentFileSystem(AsyncFileSystem):
     """
     The files in torrents, fetched a piece at a time as they're read.
 
-    Pieces are kept in the config's :attr:`.Config.download_dir`,
+    Pieces are kept in the config's :attr:`.PathConfig.download_dir`,
     so anything read once is read from disk after that.
 
     Args:
@@ -134,7 +134,8 @@ class TorrentFileSystem(AsyncFileSystem):
         elif isinstance(config, dict):
             config = Config(**config)
         if download_dir is not None:
-            config = dataclasses.replace(config, download_dir=Path(download_dir).expanduser())
+            paths = dataclasses.replace(config.paths, download_dir=Path(download_dir).expanduser())
+            config = dataclasses.replace(config, paths=paths)
         self.config = config
         self._log = init_logger("fsspec.filesystem", config)
         self.registry = TorrentRegistry(torrent_dirs, torrents, config)

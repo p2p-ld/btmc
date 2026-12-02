@@ -6,6 +6,7 @@ import pytest
 from anyio.abc import SocketAttribute
 
 from btmc import Config
+from btmc.config import TrackerConfig
 from btmc.exceptions import TrackerError
 from btmc.protocol.messages import AnnounceRequest, AnnounceResponse
 from btmc.protocol.tracker import announce, check_url
@@ -20,7 +21,9 @@ async def test_unanswered_announce_times_out():
     async with await anyio.create_udp_socket(local_host="127.0.0.1") as silent:
         url = f"udp://127.0.0.1:{silent.extra(SocketAttribute.local_port)}/announce"
         with pytest.raises(TrackerError):
-            await announce(url, REQUEST, config=Config(announce_timeout=0.2))
+            await announce(
+                url, REQUEST, config=Config(trackers=TrackerConfig(announce_timeout=0.2))
+            )
         packets = []
         with anyio.move_on_after(0.2):
             async for packet, _ in silent:

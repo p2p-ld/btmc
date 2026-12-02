@@ -240,7 +240,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                     )
                     async with self.shared.connections:
                         if connection is None:
-                            with anyio.fail_after(self.config.connect_timeout):
+                            with anyio.fail_after(self.config.peers.connect_timeout):
                                 connection = BufferedByteStream(
                                     await anyio.connect_tcp(str(self.addr.ip), self.addr.port)
                                 )
@@ -317,7 +317,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         try:
             while not self.closed:
                 data = KeepAlive().encode()
-                with anyio.move_on_after(self.config.keepalive_interval):
+                with anyio.move_on_after(self.config.peers.keepalive_interval):
                     data = await outgoing.receive()
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
@@ -331,7 +331,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
 
     async def _timeout_loop(self) -> None:
         while not self.closed:
-            await anyio.sleep(self.config.timeout_check_interval)
+            await anyio.sleep(self.config.peers.timeout_check_interval)
             self._check_timeouts(anyio.current_time())
 
     @staticmethod
@@ -431,11 +431,14 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         if not self.requests or self.received != self._progress_bytes:
             self._progress_at, self._progress_bytes = now, self.received
         if self.remote_peer_id is None:
-            if now - self.received_at > self.config.connect_timeout + self.config.handshake_timeout:
+            if (
+                now - self.received_at
+                > self.config.peers.connect_timeout + self.config.peers.handshake_timeout
+            ):
                 self.close(CloseReason.NO_HANDSHAKE)
-        elif self.requests and now - self._progress_at > self.config.request_timeout:
+        elif self.requests and now - self._progress_at > self.config.peers.request_timeout:
             self.close(CloseReason.REQUESTS_TIMED_OUT)
-        elif now - self.received_at > self.config.peer_idle_timeout:
+        elif now - self.received_at > self.config.peers.idle_timeout:
             self.close(CloseReason.IDLE)
 
     def _release_requests(self) -> None:

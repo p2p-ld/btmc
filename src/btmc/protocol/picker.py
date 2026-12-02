@@ -78,7 +78,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
 
     Args:
         layout: the torrent's pieces and files
-        config: settings, including :attr:`.Config.max_pieces_checking`
+        config: settings, including :attr:`.TorrentConfig.max_pieces_checking`
         have: the pieces we have already
     """
 
@@ -87,7 +87,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
         super().__init__(PieceState)
         self.n_pieces = layout.n_pieces
         self._layout = layout
-        self._max_checking = config.max_pieces_checking
+        self._max_checking = config.torrents.max_pieces_checking
         self.have = Bitfield(self.n_pieces) if have is None else have
         """Pieces that passed their hash check and were written. Only the picker changes it."""
         self._wanted: dict[PieceIndex, _WantedPiece] = {}

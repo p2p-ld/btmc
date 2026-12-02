@@ -73,7 +73,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
       and closes itself
     - one per tracker and info hash, announcing while anything is wanted
     - one per known peer given as a host name, looking it up
-    - a heartbeat, every :attr:`.Config.connect_interval`, for what depends on time:
+    - a heartbeat, every :attr:`.SwarmConfig.connect_interval`, for what depends on time:
       retrying peers whose backoff has run out, and giving up connections
       other torrents are waiting for
 
@@ -165,7 +165,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
                             self.add_candidate(addr, info_hash)
                     self._connect(anyio.current_time())
                     while True:
-                        await anyio.sleep(self.config.connect_interval)
+                        await anyio.sleep(self.config.swarm.connect_interval)
                         self._heartbeat(anyio.current_time())
         finally:
             self._tg = None
@@ -183,7 +183,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         with anyio.CancelScope(shield=True):
             if self._tg is not None:
                 await self._stopped.wait()
-            with anyio.move_on_after(self.config.stopped_announce_timeout):
+            with anyio.move_on_after(self.config.trackers.stopped_timeout):
                 async with anyio.create_task_group() as tg:
                     for url, info_hash in list(self.announced):
                         tg.start_soon(self._announce_stopped, url, info_hash)
@@ -236,7 +236,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
     async def _resolve_candidate(self, name: DomainAddr, info_hashes: Sequence[bytes]) -> None:
         """Look up a peer given by host name, and add the address it points to as a candidate"""
         try:
-            with anyio.fail_after(self.config.connect_timeout):
+            with anyio.fail_after(self.config.peers.connect_timeout):
                 addr = await name.resolve()
         # including the TimeoutError from fail_after
         except OSError as e:
@@ -265,11 +265,11 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             return
         if peer.received:
             candidate.failures = 0
-            candidate.retry_at = now + self.config.peer_retry
+            candidate.retry_at = now + self.config.swarm.retry
         else:
             candidate.failures += 1
-            candidate.retry_at = now + self.config.peer_backoff * 2**candidate.failures
-            if candidate.failures > self.config.max_peer_failures:
+            candidate.retry_at = now + self.config.swarm.backoff * 2**candidate.failures
+            if candidate.failures > self.config.swarm.max_failures:
                 del self._candidates[peer.addr]
 
     def _ready_candidates(self, now: float) -> list[tuple[Addr, bytes]]:
@@ -289,10 +289,11 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
 
     def _should_connect(self, addr: Addr) -> bool:
         """Whether to open a connection with a peer, whichever side starts it"""
+        max_peers = self.config.peers.connections.torrent
         return (
             self._tg is not None
             and self.picker.n_wanted > 0
-            and len(self.peers) < self.config.max_peers
+            and (max_peers is None or len(self.peers) < max_peers)
             and addr not in self.peers
             and not self.shared.is_banned(addr)
         )
@@ -379,7 +380,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         """Request blocks until the peer's pipeline is full or it has nothing we want"""
         if peer.choked or not peer.interested or peer.closed:
             return
-        while len(peer.requests) < self.config.pipeline_depth:
+        while len(peer.requests) < self.config.peers.pipeline_depth:
             block = self.picker.pick(peer.has)
             if block is None:
                 if not peer.requests:
@@ -425,7 +426,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             self._log.info("%s refused %s: %r", url, info_hash.hex(), str(e))
             now = anyio.current_time()
             self.shared.announced(url, now)
-            return now + self.config.announce_retry
+            return now + self.config.trackers.announce_retry
         except TrackerError as e:
             self._log.info("announce to %s failed: %s", url, e)
             self.shared.announced(url, anyio.current_time(), answered=False)
@@ -442,10 +443,10 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
                 self.add_candidate(addr, info_hash)
             self._connect(now)
         if response.interval is None:
-            return now + self.config.announce_retry
+            return now + self.config.trackers.announce_retry
         return now + min(
-            max(response.interval, self.config.min_announce_interval),
-            self.config.max_announce_interval,
+            max(response.interval, self.config.trackers.min_interval),
+            self.config.trackers.max_interval,
         )
 
     async def _announce_stopped(self, url: str, info_hash: bytes) -> None:
@@ -470,7 +471,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             downloaded=self._downloaded,
             left=max(left, 0),
             event=event,
-            numwant=self.config.numwant,
+            numwant=self.config.trackers.numwant,
         )
 
     def _checked_trackers(self, tiers: list[list[str]]) -> list[str]:

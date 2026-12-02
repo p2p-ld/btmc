@@ -90,12 +90,13 @@ def mount(
 
     config = client_config(listen)
     if download_dir is not None:
-        config = dataclasses.replace(config, download_dir=download_dir.expanduser())
-    dest = config.download_dir / torrent_name(torrent)
+        paths = dataclasses.replace(config.paths, download_dir=download_dir.expanduser())
+        config = dataclasses.replace(config, paths=paths)
+    dest = config.paths.download_dir / torrent_name(torrent)
     if clear_cache:
         # the torrent's resume files too, including ones for other directories,
         # which only means those get checked again
-        for path in (dest, config.state_dir / "resume" / torrent_name(torrent)):
+        for path in (dest, config.paths.state_dir / "resume" / torrent_name(torrent)):
             if path.exists():
                 shutil.rmtree(path)
                 console.print(f"cleared {path}", markup=False)

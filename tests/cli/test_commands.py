@@ -96,7 +96,7 @@ def test_fetch_piece_out_of_range(torrent_file, tmp_path):
 def test_torrent_past_the_limits(torrent_file, tmp_path, monkeypatch):
     """The torrent is read with the limits in btmc.toml"""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "btmc.toml").write_text("[torrent_limits]\nmax_pieces = 1\n")
+    (tmp_path / "btmc.toml").write_text("[torrents.load_limits]\nmax_pieces = 1\n")
     result = CliRunner().invoke(
         main, ["fetch", str(torrent_file), str(tmp_path / "dest"), "--no-trackers"]
     )
