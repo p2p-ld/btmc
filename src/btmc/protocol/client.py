@@ -312,13 +312,19 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     async def _incoming(self, stream: SocketStream) -> None:
         """
         Read an incoming connection's handshake, and hand it to its torrent.
-        Connections from blocked addresses are closed without reading anything.
+        Connections from blocked addresses are closed without reading anything,
+        and so are ones that were reset before we got to them.
         """
         assert self._shared is not None
         connection = BufferedByteStream(stream)
         accepted = False
         try:
-            remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
+            try:
+                remote = cast(IPSockAddrType, stream.extra(SocketAttribute.remote_address))
+            except anyio.TypedAttributeLookupError:
+                # a connection that's been reset isn't connected to anything, so it has no address
+                self._log.debug("incoming connection was reset before it was read")
+                return
             addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
             if self._shared.is_blocked(addr):
                 return
@@ -328,6 +334,9 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             accepted = t is not None and t.accept_connection(connection, addr, handshake)
         except PEER_ERRORS as e:
             self._log.debug("incoming connection failed: %r", e)
+        except Exception:
+            # one connection going wrong closes only it, in the finally, never the client
+            self._log.exception("Unhandled exception handling an incoming connection")
         finally:
             # including when the client stops while we wait for the handshake
             if not accepted:

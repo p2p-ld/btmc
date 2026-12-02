@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import anyio
 import pytest
+from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteStream
 
 from btmc import Client, Config, TorrentState
@@ -424,6 +425,52 @@ async def test_reset_connection(client, one_torrent):
         await stream.send(Handshake(one_torrent.info_hashes[0], b"B" * 20).encode())
         handshake = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
     assert handshake.peer_id == client.peer_id
+
+
+async def test_reset_before_its_address_is_read(client):
+    """
+    A connection reset after it's accepted, but before the client reads who it's from,
+    has no address any more. It's closed like any other we don't take.
+    """
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        remote = socket.create_connection(server.getsockname())
+        sock, _ = server.accept()
+    stream = await SocketStream.from_socket(sock)
+    # closing with a zero linger sends a reset
+    remote.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    remote.close()
+    await client._incoming(stream)
+    assert stream.extra(SocketAttribute.raw_socket).fileno() == -1
+
+
+@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+async def test_failing_incoming_connection(client, one_torrent, monkeypatch, caplog):
+    """
+    Something unexpected going wrong with one incoming connection is logged,
+    and closes only that connection: the client takes the next one
+    """
+    one_torrent.want([0])
+    get = client.get
+    calls = 0
+
+    def fails_once(info_hash: bytes) -> TorrentState | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("a bug")
+        return get(info_hash)
+
+    monkeypatch.setattr(client, "get", fails_once)
+    handshake = Handshake(one_torrent.info_hashes[0], b"B" * 20).encode()
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as failing:
+        await failing.send(handshake)
+        with pytest.raises((anyio.IncompleteRead, anyio.EndOfStream)):
+            await failing.receive_exactly(Handshake.LENGTH)
+    assert "Unhandled exception handling an incoming connection" in caplog.text
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as stream:
+        await stream.send(handshake)
+        answer = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
+    assert answer.peer_id == client.peer_id
 
 
 async def test_failed_start_closes(tmp_path):
