@@ -84,13 +84,12 @@ class ClientConfig:
     """Address to take incoming connections on. ``None`` doesn't listen."""
     port: int = 6881
     """Port to listen on, or 0 for any free port. It's also the port we announce."""
-    resource_backoff: float = 0.1
+    accept_backoff: float = 0.1
     """
-    How long to wait when we're out of something, like file descriptors, before trying
-    again, doubled each time in a row: to accept a connection, or to read or write
-    a torrent's files. It frees up as connections close.
+    How long to stop taking connections when we're out of what they need,
+    like file descriptors, doubled each time in a row until one is accepted
     """
-    max_resource_backoff: float = 10
+    max_accept_backoff: float = 10
     ip_blocklist: list[IPv4Network | IPv6Network] = dataclasses.field(
         default_factory=lambda: [ipaddress.ip_network(net) for net in DEFAULT_IP_BLOCKLIST]
     )
