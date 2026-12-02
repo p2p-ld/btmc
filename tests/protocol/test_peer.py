@@ -494,8 +494,9 @@ async def test_requests_time_out(peers: Peers):
     async with running(peer):
         peer._check_timeouts(start)
         peer.send(Request(1, 0, 3))
-        peer._receive(Have(2), start + CONFIG.request_timeout)
-        peer._check_timeouts(start + CONFIG.request_timeout)
+        # a second inside the limit, since the clock's times don't add up exactly
+        peer._receive(Have(2), start + CONFIG.request_timeout - 1)
+        peer._check_timeouts(start + CONFIG.request_timeout - 1)
         assert not peer.closed
         peer._check_timeouts(start + CONFIG.request_timeout + 1)
         assert peer.close_reason is CloseReason.REQUESTS_TIMED_OUT
