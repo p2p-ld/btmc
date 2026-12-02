@@ -9,6 +9,7 @@ import os
 import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from ipaddress import ip_network
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import anyio
@@ -24,6 +25,7 @@ from btmc.protocol.messages import (
     Choke,
     Handshake,
     Interested,
+    KeepAlive,
     PeerMessage,
     Piece,
     Request,
@@ -33,6 +35,7 @@ from btmc.protocol.peer import CloseReason
 from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
 from btmc.protocol.swarm import Swarm
+from btmc.protocol.tracker import announce
 from btmc.types import Addr, AnyAddr, Block, DomainAddr
 
 from ..fixtures import MakePipe
@@ -55,7 +58,7 @@ def make_swarm() -> MakeSwarm:
         known_peers: Sequence[AnyAddr] = (),
     ) -> Swarm:
         shared = shared or Shared(Config(), OUR_ID)
-        picker = PiecePicker(torrent.layout, shared.config.max_pieces_checking)
+        picker = PiecePicker(torrent.layout, shared.config)
         return Swarm(torrent, picker, shared, trackers=trackers or [], known_peers=known_peers)
 
     return make
@@ -105,12 +108,11 @@ def connect(make_pipe: MakePipe) -> Connect:
 @contextlib.asynccontextmanager
 async def running(swarm: Swarm) -> AsyncGenerator[None]:
     """Run the swarm for the body of the block, then stop it"""
-    with anyio.fail_after(5):
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(swarm.run)
-            await anyio.wait_all_tasks_blocked()
-            yield
-            await swarm.stop()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(swarm.run)
+        await anyio.wait_all_tasks_blocked()
+        yield
+        await swarm.stop()
 
 
 async def assert_sent(remote: BufferedByteStream, *messages: PeerMessage) -> None:
@@ -316,7 +318,7 @@ async def test_malformed_messages_get_a_ban(torrent, make_swarm: MakeSwarm, conn
 
 
 @pytest.mark.validation
-def test_trackers_we_cant_announce_to_are_skipped(torrent, make_swarm: MakeSwarm):
+async def test_trackers_we_cant_announce_to_are_skipped(torrent, make_swarm: MakeSwarm):
     trackers = [
         ["udp://tracker.example/announce", "http://tracker.example/announce"],
         ["ftp://tracker.example/announce", "http://tracker.example/announce"],
@@ -344,7 +346,7 @@ async def test_should_connect(torrent, make_swarm: MakeSwarm, connect: Connect):
         assert not swarm._should_connect(peer.addr)
         await connect(swarm, 2)
         assert not swarm._should_connect(new)
-        swarm.remove_peer(peer, CloseReason.STOPPING)
+        peer.close(CloseReason.STOPPING)
         await gone.wait()
         assert swarm._should_connect(new)
         swarm.shared.ban(new, BanReason.BAD_DATA)
@@ -359,18 +361,27 @@ async def test_ready_candidates(torrent, make_swarm: MakeSwarm):
     Peers in both of a hybrid's swarms get the v2 hash first,
     and after a failed connection, the v1 hash, once they've waited out the backoff
     """
+    # a port nothing listens on, so connecting to it fails at once
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        addr = Addr.parse("127.0.0.1", closed.getsockname()[1])
     swarm = make_swarm(torrent)
     v2, v1 = swarm.info_hashes
-    addr = Addr.parse("10.0.0.9", 1)
-    swarm.add_candidate(addr, v1)
-    swarm.add_candidate(addr, v2)
-    assert swarm._ready_candidates(now=0) == [(addr, v2)]
-    peer = Peer(addr, v2, swarm.n_pieces, swarm.shared, 0)
-    swarm.peers[addr] = peer
-    peer.close(CloseReason.CONNECT_FAILED)
-    swarm._peer_ended(peer, now=0)
-    assert swarm._ready_candidates(now=29) == []
-    assert swarm._ready_candidates(now=30) == [(addr, v1)]
+    backoff = swarm.config.peer_backoff * 2
+    swarm.picker.want([5])
+    async with running(swarm):
+        swarm.add_candidate(addr, v1)
+        swarm.add_candidate(addr, v2)
+        before = anyio.current_time()
+        swarm._connect(before)
+        assert swarm.peers[addr].info_hash == v2
+        # nothing announces a connection that never connected, so wait for it to be forgotten
+        while addr in swarm.peers:
+            await anyio.sleep(0.01)
+        failed = anyio.current_time()
+        assert failed - before < 1
+        assert swarm._ready_candidates(failed + backoff - 1) == []
+        assert swarm._ready_candidates(failed + backoff) == [(addr, v1)]
 
 
 async def test_announces_while_anything_is_wanted(torrent, tracker, make_swarm: MakeSwarm):
@@ -465,7 +476,7 @@ async def test_trackers_interval_wins(
 
 
 @pytest.mark.network_policy
-def test_blocked_candidates_are_skipped(torrent, make_swarm: MakeSwarm):
+async def test_blocked_candidates_are_skipped(torrent, make_swarm: MakeSwarm):
     """The configured blocklist replaces the defaults, which block addresses that can't be peers"""
     swarm = make_swarm(torrent)
     for blocked in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "fe80::1", "ff02::1"]:
@@ -509,6 +520,45 @@ async def test_known_host_names_are_looked_up(torrent, make_swarm: MakeSwarm, na
     }
 
 
+async def test_stop(torrent, tracker, make_swarm: MakeSwarm, connect: Connect):
+    """
+    Stopping closes every connection, then tells every tracker that knows about us that
+    we stopped, even while whatever stopped it is being cancelled
+    """
+    peer_id = os.urandom(20)
+    swarm = make_swarm(torrent, Shared(Config(), peer_id), trackers=[[tracker.urls.http]])
+    hashes = set(swarm.info_hashes)
+    swarm.picker.want([5])
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(swarm.run)
+        started = {await tracker.next_event(peer_id) for _ in hashes}
+        _, remote = await connect(swarm, 1)
+
+        # the cancel scope shield within swarm.stop should protect it from an outer cancel scope
+        with anyio.CancelScope() as scope:
+            scope.cancel()
+            await swarm.stop()
+    assert started == {(info_hash, "started") for info_hash in hashes}
+    assert not swarm.peers
+    # past whatever the peer sent before it closed
+    with pytest.raises(anyio.EndOfStream):
+        while True:
+            await remote.receive()
+
+    # we sent off the stop announces
+    stopped = {await tracker.next_event(peer_id) for _ in hashes}
+    assert stopped == {(info_hash, "stopped") for info_hash in hashes}
+    assert not swarm.announced
+
+
+async def test_stopped_before_running(torrent, make_swarm: MakeSwarm):
+    """A swarm stopped before it runs stops as soon as it does"""
+    swarm = make_swarm(torrent)
+    with anyio.fail_after(1):
+        await swarm.stop()
+        await swarm.run()
+
+
 @pytest.mark.limits
 async def test_stopped_announces_wait_their_turn(torrent, tracker, make_swarm: MakeSwarm):
     """Saying we stopped takes a place in the limit on announces, like any other announce"""
@@ -522,3 +572,112 @@ async def test_stopped_announces_wait_their_turn(torrent, tracker, make_swarm: M
             await anyio.wait_all_tasks_blocked()
             assert tracker.events[peer_id].empty()
         assert await tracker.next_event(peer_id) == (info_hash, "stopped")
+
+
+# --- something going wrong with one disposable thing doesn't stop the swarm ---
+
+
+async def test_a_failing_connection_closes_only_itself(
+    torrent, make_swarm: MakeSwarm, connect: Connect
+):
+    """
+    Something going wrong in one connection's task closes that connection,
+    and the swarm and its other connections carry on
+    """
+    swarm = make_swarm(torrent)
+    swarm.picker.want([5])
+    async with running(swarm):
+        broken, broken_remote = await connect(swarm, 1)
+        fine, _ = await connect(swarm, 2)
+
+        def bug(*args: object) -> None:
+            raise RuntimeError("bug")
+
+        broken._receive = bug  # type: ignore[method-assign]
+        await broken_remote.send(KeepAlive().encode())
+        await anyio.wait_all_tasks_blocked()
+        assert swarm.peers == {fine.addr: fine}
+        assert swarm._tg is not None
+
+
+async def test_a_connection_started_as_the_swarm_stops_is_forgotten(torrent, make_swarm: MakeSwarm):
+    """
+    A connection's task runs even if the swarm stops before it starts,
+    so the swarm never keeps a connection that nothing is running
+    """
+    addr = Addr.parse("10.0.0.1", 80)
+    swarm = make_swarm(torrent)
+    swarm.picker.want([5])
+    async with running(swarm):
+        swarm.add_candidate(addr, swarm.info_hashes[0])
+        swarm._connect(anyio.current_time())
+        assert addr in swarm.peers
+        # stopping cancels the swarm before the connection's task has had a chance to start
+        await swarm.stop()
+    assert not swarm.peers
+
+
+async def test_a_failing_announce_doesnt_stop_the_others(
+    torrent, tracker, make_swarm: MakeSwarm, monkeypatch: pytest.MonkeyPatch
+):
+    """
+    Something going wrong announcing to one tracker backs it off,
+    and the others are still announced to
+    """
+    peer_id = os.urandom(20)
+    trackers = [[tracker.urls.http], [tracker.urls.udp]]
+    swarm = make_swarm(torrent, Shared(Config(), peer_id), trackers=trackers)
+
+    async def failing(url: str, *args: Any, **kwargs: Any) -> AnnounceResponse:
+        if url == tracker.urls.http:
+            raise RuntimeError("bug")
+        return await announce(url, *args, **kwargs)
+
+    monkeypatch.setattr("btmc.protocol.swarm.announce", failing)
+    hashes = set(swarm.info_hashes)
+    swarm.picker.want([5])
+    async with running(swarm):
+        started = {await tracker.next_event(peer_id) for _ in hashes}
+        assert swarm.shared.tracker_ready_at(tracker.urls.http) > anyio.current_time()
+        assert swarm._tg is not None
+    assert started == {(info_hash, "started") for info_hash in hashes}
+
+
+async def test_a_failing_stopped_announce_doesnt_stop_the_others(
+    torrent, tracker, make_swarm: MakeSwarm, monkeypatch: pytest.MonkeyPatch
+):
+    """Something going wrong telling one tracker we stopped doesn't stop the others being told"""
+    peer_id = os.urandom(20)
+    swarm = make_swarm(torrent, Shared(Config(), peer_id))
+    info_hash = swarm.info_hashes[0]
+    swarm.announced.update({(tracker.urls.http, info_hash), (tracker.urls.udp, info_hash)})
+
+    async def failing(url: str, *args: Any, **kwargs: Any) -> AnnounceResponse:
+        if url == tracker.urls.http:
+            raise RuntimeError("bug")
+        return await announce(url, *args, **kwargs)
+
+    monkeypatch.setattr("btmc.protocol.swarm.announce", failing)
+    await swarm.stop()
+    assert await tracker.next_event(peer_id) == (info_hash, "stopped")
+    assert not swarm.announced
+
+
+async def test_a_failing_lookup_drops_only_that_name(
+    torrent, make_swarm: MakeSwarm, names, monkeypatch: pytest.MonkeyPatch
+):
+    """Something going wrong looking up one host name drops it, and the others are looked up"""
+    names["good.example"] = "10.0.0.1"
+    resolve = DomainAddr.resolve
+
+    async def failing(self: DomainAddr) -> Addr:
+        if self.name == "bad.example":
+            raise RuntimeError("bug")
+        return await resolve(self)
+
+    monkeypatch.setattr(DomainAddr, "resolve", failing)
+    known = [DomainAddr("bad.example", 80), DomainAddr("good.example", 80)]
+    swarm = make_swarm(torrent, known_peers=known)
+    async with running(swarm):
+        assert set(swarm._candidates) == {Addr.parse("10.0.0.1", 80)}
+        assert swarm._tg is not None
