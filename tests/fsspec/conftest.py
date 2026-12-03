@@ -37,10 +37,10 @@ async def make_fs(anyio_backend: str) -> AsyncIterator[MakeFs]:
 
 @pytest.fixture
 def torrent_fs(
-    make_fs: MakeFs, torrent: Torrent, seeders: list[LtSeeder], tmp_path: Path
+    make_fs: MakeFs, torrent_model: Torrent, seeders: list[LtSeeder], tmp_path: Path
 ) -> MakeTorrentFs:
     """
-    Makes filesystems with the :func:`.torrent` in them, fetching from a seeder,
+    Makes filesystems with the :func:`.torrent_model` in them, fetching from a seeder,
     and gives the torrent's path in each. Each gets its own download directory.
     """
     n_made = 0
@@ -52,13 +52,13 @@ def torrent_fs(
         n_made += 1
         fs = make_fs(
             download_dir=tmp_path / f"downloads-{n_made}",
-            torrents=[torrent],
+            torrents=[torrent_model],
             zips=zips,
             trackers=[],
             peers=[seeders[0].addr],
             asynchronous=asynchronous,
         )
-        return fs, torrent_name(torrent)
+        return fs, torrent_name(torrent_model)
 
     return make
 
