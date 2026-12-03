@@ -115,11 +115,11 @@ async def test_fetch_modes(torrent_fs, torrent, fetch):
     Closing it doesn't stop them.
     """
     fs, t = torrent_fs(asynchronous=True)
-    state = await fs.torrent_state(torrent)
+    handle = await fs.torrent_handle(torrent)
     for path in [f"{t}/big.bin", f"{t}/archive.zip.d/stored.bin"]:
         await (await fs.open_async(path, fetch=fetch)).close()
         pieces = fs._pieces(await fs._alocate(path))
-        asked = [p for p in pieces if state.picker.is_wanted(p) or p in state.have]
+        asked = [p for p in pieces if handle.picker.is_wanted(p) or p in handle.have]
         if fetch is FetchMode.WHOLE_FILE:
             assert asked == pieces, path
         elif path.endswith("big.bin"):

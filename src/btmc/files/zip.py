@@ -13,7 +13,7 @@ import anyio.from_thread
 import anyio.to_thread
 
 from btmc.protocol.client import Client
-from btmc.protocol.torrent import TorrentState
+from btmc.protocol.torrent import TorrentHandle
 from btmc.types import PieceIndex
 
 _LOCAL_HEADER = struct.Struct("<4s2B4HL2L2H")
@@ -42,7 +42,7 @@ class TorrentZip:
         path: path of the zip file within the torrent, as in :attr:`.Torrent.files`
     """
 
-    def __init__(self, client: Client, torrent: TorrentState, path: str):
+    def __init__(self, client: Client, torrent: TorrentHandle, path: str):
         self.client = client
         self.torrent = torrent
         self.path = path
@@ -159,7 +159,7 @@ class _BlockingReader(io.RawIOBase):
     Cancelling the task that started the thread cancels the fetch it's waiting on.
     """
 
-    def __init__(self, client: Client, torrent: TorrentState, path: str):
+    def __init__(self, client: Client, torrent: TorrentHandle, path: str):
         self._client = client
         self._torrent = torrent
         self._path = path

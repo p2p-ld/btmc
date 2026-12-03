@@ -6,7 +6,7 @@ import platformdirs
 import pytest
 from torrent_models import Torrent
 
-from btmc import Client, Config, TorrentState
+from btmc import Client, Config, Event, TorrentHandle
 from btmc.config import PathConfig
 
 from .seeders import LtSeeder
@@ -61,9 +61,9 @@ async def client(config: Config, tracker: MiniTracker) -> AsyncIterator[Client]:
     A running client. After the test it stops, and every torrent it had
     has closed its connections and left the tracker's swarms.
     """
-    added: list[TorrentState] = []
+    added: list[TorrentHandle] = []
     async with Client(config=config) as client:
-        client.add_callback("added", added.append)
+        client.add_callback(Event.ADDED, added.append)
         yield client
     for t in added:
         assert not t.swarm.peers
@@ -71,12 +71,12 @@ async def client(config: Config, tracker: MiniTracker) -> AsyncIterator[Client]:
 
 
 @pytest.fixture
-async def one_torrent(client: Client, torrent: Torrent) -> TorrentState:
+async def one_torrent(client: Client, torrent: Torrent) -> TorrentHandle:
     """The torrent, added to the client with no trackers, so it has no peers unless given some"""
     return client.add(torrent, trackers=[])
 
 
 @pytest.fixture
-async def seeded(client: Client, torrent: Torrent, seeders: list[LtSeeder]) -> TorrentState:
+async def seeded(client: Client, torrent: Torrent, seeders: list[LtSeeder]) -> TorrentHandle:
     """The torrent, added to the client with no trackers, and the libtorrent seeders as peers"""
     return client.add(torrent, trackers=[], known_peers=[s.addr for s in seeders])

@@ -16,20 +16,20 @@ class ClientError(BtmcError):
 
 
 class TorrentError(BtmcError):
-    """Something went wrong with a :class:`.TorrentState`"""
+    """Something went wrong with a :class:`.TorrentHandle`"""
 
 
 class TorrentStopped(TorrentError):
     """
     The torrent was stopped before the pieces being waited for arrived,
-    with :meth:`.TorrentState.stop`, by being removed, or by its client stopping
+    with :meth:`.TorrentHandle.stop`, by being removed, or by its client stopping
     """
 
 
 class TorrentErrored(TorrentError):
     """
     Something went wrong with the torrent, which is the ``__cause__``.
-    Usually it stopped, :attr:`.TorrentStatus.ERRORED`, which :meth:`.TorrentState.run` raises,
+    Usually it stopped, :attr:`.TorrentState.ERRORED`, which :meth:`.TorrentHandle.run` raises,
     and so does any fetch that was waiting on it.
     """
 

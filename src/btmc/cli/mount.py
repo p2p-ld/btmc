@@ -115,7 +115,7 @@ def mount(
             client = sync(fs.loop, fs.get_client)
             sync(fs.loop, _on_loop, progress.attach, client)
             # so it starts finding peers before anything's read
-            sync(fs.loop, fs.torrent_state, torrent)
+            sync(fs.loop, fs.torrent_handle, torrent)
             try:
                 root = torrent_name(torrent)
                 fuse_mount(fs, root, mountpoint, torrent.info.name, FetchMode(fetch))

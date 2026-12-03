@@ -33,7 +33,7 @@ from btmc.files.zip import TorrentZip, ZipMember
 from btmc.fsspec.registry import TorrentRegistry
 from btmc.logging import BtmcLogger, init_logger
 from btmc.protocol.client import Client
-from btmc.protocol.torrent import TorrentState
+from btmc.protocol.torrent import TorrentHandle
 from btmc.types import AnyAddr, PieceIndex, parse_addr
 from btmc.utils import torrent_name
 
@@ -196,7 +196,7 @@ class TorrentFileSystem(AsyncFileSystem):
                 return await member.read(start, end - start)
             finally:
                 member.close()
-        t = await self.torrent_state(location.torrent)
+        t = await self.torrent_handle(location.torrent)
         return await t.read(location.path, start, end)
 
     async def _get_file(self, rpath: str, lpath: str, **kwargs: Any) -> None:
@@ -208,7 +208,7 @@ class TorrentFileSystem(AsyncFileSystem):
         elif location.stat.size == 0:
             Path(lpath).write_bytes(b"")
         else:
-            t = await self.torrent_state(location.torrent)
+            t = await self.torrent_handle(location.torrent)
             source = await t.fetch_file(location.path)
             await asyncio.to_thread(shutil.copyfile, source, lpath)
 
@@ -264,7 +264,7 @@ class TorrentFileSystem(AsyncFileSystem):
         if location.stat.kind is NodeKind.DIRECTORY:
             raise IsADirectoryError(path)
         if fetch is FetchMode.WHOLE_FILE:
-            (await self.torrent_state(location.torrent)).want(self._pieces(location))
+            (await self.torrent_handle(location.torrent)).want(self._pieces(location))
         member = None
         if location.zip is not None:
             member = await location.zip.zip.open_member(location.path)
@@ -287,7 +287,7 @@ class TorrentFileSystem(AsyncFileSystem):
                     self._finalizer = weakref.finalize(self, self._stop_client, self.loop, client)
         return self._client
 
-    async def torrent_state(self, torrent: Torrent[Any]) -> TorrentState:
+    async def torrent_handle(self, torrent: Torrent[Any]) -> TorrentHandle:
         """The torrent in the client, added the first time, which starts it fetching"""
         client = await self.get_client()
         return client.add(torrent, trackers=self.trackers, known_peers=self.peers)
@@ -301,7 +301,7 @@ class TorrentFileSystem(AsyncFileSystem):
         if location.stat.kind is NodeKind.DIRECTORY:
             return None
         pieces = self._pieces(location)
-        have = (await self.torrent_state(location.torrent)).have
+        have = (await self.torrent_handle(location.torrent)).have
         n_have = sum(piece in have for piece in pieces)
         if n_have == len(pieces):
             return FileStatus.ON_DISK
@@ -385,7 +385,7 @@ class TorrentFileSystem(AsyncFileSystem):
         key = (torrent_name(torrent), path)
         if key not in self._zip_dirs:
             zip_path = self._tree(torrent).zip_dirs[path]
-            zip = TorrentZip(await self.get_client(), await self.torrent_state(torrent), zip_path)
+            zip = TorrentZip(await self.get_client(), await self.torrent_handle(torrent), zip_path)
             tree = _Tree.from_zip(await zip.open(), zip_path, self._log)
             # if two tasks read the index at once, keep the first
             self._zip_dirs.setdefault(key, _ZipDir(path, zip, tree))
