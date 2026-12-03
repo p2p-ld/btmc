@@ -1,20 +1,24 @@
 import asyncio
 import errno
 import gc
+import itertools
 import json
 import socket
 import struct
+import sys
 import warnings
 from collections import Counter, defaultdict
-from unittest.mock import Mock
+from ipaddress import ip_network
+from unittest.mock import AsyncMock, Mock
 
 import anyio
 import pytest
 from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteStream
 
-from btmc import Client, Config, TorrentState
-from btmc.exceptions import TorrentErrored, TorrentStopped
+from btmc import Client, Config, TorrentState, system
+from btmc.config import ClientConfig, Connections, PathConfig, PeerConfig, TorrentConfig
+from btmc.exceptions import ClientError, TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Handshake
 from btmc.protocol.shared import BanReason
 from btmc.protocol.torrent import TorrentStatus
@@ -95,7 +99,12 @@ async def test_hybrid_single_version_peer(client, torrent, tracker, fake_seeder,
     assert fake.refused == 0
 
 
-@pytest.mark.parametrize("config", [{"pipeline_depth": 1}], indirect=True)
+@pytest.mark.parametrize(
+    "config",
+    # every peer here is on 127.0.0.1
+    [{"peers": PeerConfig(pipeline_depth=1, connections=Connections(ip=None))}],
+    indirect=True,
+)
 @pytest.mark.parametrize("version", ["hybrid"], indirect=True)
 async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
     """
@@ -119,7 +128,7 @@ async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
     assert any(fake.addr in s and s & lt_addrs for s in senders_by_piece(block).values())
 
 
-@pytest.mark.parametrize("config", [{"pipeline_depth": 1}], indirect=True)
+@pytest.mark.parametrize("config", [{"peers": PeerConfig(pipeline_depth=1)}], indirect=True)
 async def test_piece_from_two_peers(client, seeded, seeders):
     """Asking each peer for one block at a time, pieces are made of blocks from both seeders"""
     block = Mock()
@@ -143,7 +152,7 @@ async def test_corrupt_peer(client, torrent, seeders, fake_seeder):
     assert not t.shared.is_banned(good)
 
 
-@pytest.mark.parametrize("config", [{"pipeline_depth": 1}], indirect=True)
+@pytest.mark.parametrize("config", [{"peers": PeerConfig(pipeline_depth=1)}], indirect=True)
 @pytest.mark.bans
 async def test_corrupt_peer_in_shared_pieces(client, torrent, seeders, fake_seeder):
     """
@@ -178,7 +187,9 @@ async def test_peer_drops_partway(client, torrent, seeders, fake_seeder):
     assert not t.shared.is_banned(fake.addr)
 
 
-@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+@pytest.mark.parametrize(
+    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
+)
 async def test_incoming(client, torrent, version, one_torrent, seeders):
     """With no trackers or known peers, we get the data from a peer that connects to us"""
     connected = Mock()
@@ -190,7 +201,9 @@ async def test_incoming(client, torrent, version, one_torrent, seeders):
     assert torrent.check(one_torrent.store.root)
 
 
-@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+@pytest.mark.parametrize(
+    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
+)
 async def test_stopping_closes_connections_waiting_for_a_handshake(config):
     """A connection that hasn't sent its handshake when the client stops is closed"""
     async with (
@@ -206,7 +219,13 @@ async def test_stopping_closes_connections_waiting_for_a_handshake(config):
 
 @pytest.mark.parametrize(
     "config",
-    [{"listen_host": "127.0.0.1", "port": 0, "ip_blocklist": ["127.0.0.0/8"]}],
+    [
+        {
+            "client": ClientConfig(
+                listen_host="127.0.0.1", port=0, ip_blocklist=[ip_network("127.0.0.0/8")]
+            )
+        }
+    ],
     indirect=True,
 )
 @pytest.mark.network_policy
@@ -297,7 +316,7 @@ async def test_errored_torrent(client, torrents, seeders):
     """
     broken, fine = (client.add(t) for t in list(torrents.values())[:2])
 
-    def full(*args: object) -> None:
+    async def full(*args: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     broken.store.write = full  # type: ignore[method-assign]
@@ -365,11 +384,52 @@ async def test_state_file(torrent, tmp_path):
     """The client loads banned peers when it starts, and saves them when it closes"""
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"banned": [["10.0.0.1", 1]]}))
-    async with Client(config=Config(download_dir=tmp_path, state_file=path)) as client:
+    config = Config(paths=PathConfig(download_dir=tmp_path, state_file=path))
+    async with Client(config=config) as client:
         t = client.add(torrent, trackers=[])
         assert t.shared.is_banned(Addr.parse("10.0.0.1", 1))
         t.shared.ban(Addr.parse("10.0.0.2", 2), BanReason.BAD_DATA)
     assert json.loads(path.read_text()) == {"banned": [["10.0.0.1", 1], ["10.0.0.2", 2]]}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
+@pytest.mark.limits
+async def test_room_for_open_files(tmp_path, monkeypatch):
+    """
+    Starting, the client makes room for its connections, the incoming connections waiting
+    for their handshake, and torrents' open files, on top of what's open already
+    """
+    import resource
+
+    config = Config(
+        paths=PathConfig(download_dir=tmp_path),
+        peers=PeerConfig(connections=Connections(client=10), max_handshaking=2),
+        torrents=TorrentConfig(max_open_files=3),
+    )
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
+    set_to: list[tuple[int, int]] = []
+    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: set_to.append(limits))
+    open_now = system.open_files()
+    async with Client(config=config):
+        pass
+    assert set_to == [(open_now + 10 + 2 + 3, 100_000)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
+@pytest.mark.limits
+async def test_no_room_for_open_files(tmp_path, monkeypatch):
+    """A client the system won't allow enough open files for doesn't start, saying why"""
+    import resource
+
+    def refuse(*args: object) -> None:
+        raise ValueError("not allowed to raise maximum limit")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    client = Client(config=Config(paths=PathConfig(download_dir=tmp_path)))
+    with pytest.raises(ClientError, match="max_open_files"):
+        await client.start()
+    assert not client.running
 
 
 async def test_start_and_stop(torrent, tmp_path):
@@ -377,7 +437,7 @@ async def test_start_and_stop(torrent, tmp_path):
     A client can be started and stopped without being a contextmanager,
     but only started once
     """
-    client = Client(config=Config(download_dir=tmp_path))
+    client = Client(config=Config(paths=PathConfig(download_dir=tmp_path)))
     assert not client.running
     await client.start()
     assert client.running
@@ -398,7 +458,9 @@ async def test_start_and_stop(torrent, tmp_path):
         await client.start()
 
 
-@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+@pytest.mark.parametrize(
+    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
+)
 async def test_reset_connection(client, one_torrent):
     """A connection reset as soon as it's made doesn't stop the client taking others"""
     one_torrent.want([0])
@@ -440,11 +502,95 @@ async def test_reset_before_its_address_is_read(client):
     # closing with a zero linger sends a reset
     remote.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
     remote.close()
-    await client._incoming(stream)
+    await client._incoming(Mock(accept=AsyncMock(return_value=stream)))
     assert stream.extra(SocketAttribute.raw_socket).fileno() == -1
 
 
-@pytest.mark.parametrize("config", [{"listen_host": "127.0.0.1", "port": 0}], indirect=True)
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "client": ClientConfig(listen_host="127.0.0.1", port=0),
+            "peers": PeerConfig(max_handshaking=2),
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.limits
+async def test_connections_waiting_for_a_handshake(client, one_torrent):
+    """
+    Only so many connections that haven't sent a handshake are accepted at once,
+    apart from the limit on peers' connections. More wait to be accepted until one is done.
+    """
+    # FIXME: hack to wait on torrent running pending better fixtures.
+    running = anyio.Event()
+    one_torrent.add_callback(TorrentStatus.RUNNING, lambda _: running.set())
+    one_torrent.want([0])
+    if one_torrent.status is not TorrentStatus.RUNNING:
+        await running.wait()
+    shared = client._shared
+    silent = [await anyio.connect_tcp("127.0.0.1", client.port) for _ in range(3)]
+    with anyio.fail_after(1):
+        while shared.handshaking.statistics().tasks_waiting < 1:
+            await anyio.sleep(0.01)
+    assert shared.handshaking.borrowed_tokens == 2
+    assert shared.connections.borrowed_tokens == 0
+    for stream in silent:
+        await stream.aclose()
+    async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as stream:
+        await stream.send(Handshake(one_torrent.info_hashes[0], b"B" * 20).encode())
+        handshake = Handshake.decode(await stream.receive_exactly(Handshake.LENGTH))
+    assert handshake.peer_id == client.peer_id
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"client": ClientConfig(accept_backoff=0.1, max_accept_backoff=0.3)}],
+    indirect=True,
+)
+async def test_accept_backoff(client):
+    """
+    When we're out of what connections need, like file descriptors, we wait before accepting
+    again, twice as long each time in a row up to the most, until one is accepted.
+    A connection failing as it's accepted is skipped without waiting.
+    """
+    accepted = AsyncMock(extra=Mock(side_effect=anyio.TypedAttributeLookupError))
+    results = iter(
+        [
+            OSError(errno.EMFILE, "Too many open files"),
+            OSError(errno.EMFILE, "Too many open files"),
+            OSError(errno.ECONNABORTED, "Software caused connection abort"),
+            OSError(errno.EMFILE, "Too many open files"),
+            accepted,
+            OSError(errno.EMFILE, "Too many open files"),
+        ]
+    )
+    done = anyio.Event()
+    attempts = []
+
+    async def accept() -> AsyncMock:
+        attempts.append(anyio.current_time())
+        result = next(results, None)
+        if result is None:
+            done.set()
+            await anyio.Event().wait()
+        if isinstance(result, OSError):
+            raise result
+        return result
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(client._serve, Mock(accept=accept), tg)
+        await done.wait()
+        tg.cancel_scope.cancel()
+    waits = [later - earlier for earlier, later in itertools.pairwise(attempts)]
+    for waited, expected in zip(waits, [0.1, 0.2, 0, 0.3, 0, 0.1], strict=True):
+        assert expected <= waited < expected + 0.09
+    accepted.aclose.assert_awaited()
+
+
+@pytest.mark.parametrize(
+    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
+)
 async def test_failing_incoming_connection(client, one_torrent, monkeypatch, caplog):
     """
     Something unexpected going wrong with one incoming connection is logged,
@@ -484,7 +630,10 @@ async def test_failed_start_closes(tmp_path):
     path = tmp_path / "state.json"
     # so the state file can't be opened
     path.mkdir()
-    config = Config(download_dir=tmp_path, state_file=path, listen_host="127.0.0.1", port=0)
+    config = Config(
+        client=ClientConfig(listen_host="127.0.0.1", port=0),
+        paths=PathConfig(download_dir=tmp_path, state_file=path),
+    )
     client = Client(config=config)
     with pytest.raises(IsADirectoryError):
         await client.start()
@@ -494,7 +643,9 @@ async def test_failed_start_closes(tmp_path):
     await client.stop()
 
 
-@pytest.mark.parametrize("config", [{"max_connections": 1}], indirect=True)
+@pytest.mark.parametrize(
+    "config", [{"peers": PeerConfig(connections=Connections(client=1))}], indirect=True
+)
 @pytest.mark.limits
 async def test_connection_limit(client, torrents, seeders):
     """

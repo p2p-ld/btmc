@@ -25,7 +25,7 @@ def echo(line: str) -> None:
 
 def _read_torrent(ctx: click.Context, param: click.Parameter, value: Path) -> Torrent[Any]:
     try:
-        return Torrent.read(value, context={"limits": Config.from_toml().torrent_limits})
+        return Torrent.read(value, context={"limits": Config.from_toml().torrents.load_limits})
     except Exception as e:
         raise click.BadParameter(f"can't read {value}: {e}") from e
 
@@ -88,4 +88,4 @@ def client_config(listen: int | None) -> Config:
     """Settings from btmc.toml, listening on all interfaces on the ``--listen`` port if given"""
     if listen is None:
         return Config.from_toml()
-    return Config.from_toml(listen_host="0.0.0.0", port=listen)
+    return Config.from_toml(client={"listen_host": "0.0.0.0", "port": listen})

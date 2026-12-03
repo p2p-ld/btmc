@@ -26,7 +26,8 @@ class TorrentRegistry:
     Args:
         dirs: directories to look for .torrent files in, recursively
         files: torrents, or .torrent files, to add now
-        config: settings, including :attr:`.Config.torrent_limits` on the .torrent files it reads
+        config: settings, including :attr:`.TorrentConfig.load_limits`
+            on the .torrent files it reads
     """
 
     def __init__(
@@ -37,7 +38,7 @@ class TorrentRegistry:
     ):
         config = Config() if config is None else config
         self.dirs = [Path(d) for d in dirs]
-        self._limits = config.torrent_limits
+        self._limits = config.torrents.load_limits
         self._log = init_logger("fsspec.registry", config)
         self._torrents: dict[bytes, Torrent[Any]] = {}
         """info hash, see :func:`.wire_hash` -> torrent"""

@@ -2,6 +2,7 @@ import os
 from collections.abc import Iterable
 from pathlib import Path
 
+import anyio
 from torrent_models import safe_join
 from torrent_models.types.v1 import V1PieceRange
 from torrent_models.types.v2 import BLOCK_SIZE, V2PieceRange
@@ -19,22 +20,26 @@ class PieceStore:
     The resume file is trusted as-is, without rechecking the data. Without one,
     whatever data is already there is checked with :meth:`.read_piece`, to make one.
 
-    Reading and writing block, so run them in a worker thread.
-    Pieces can be written from several threads at once, since they never overlap,
-    but call :meth:`.save_have` from one thread at a time.
+    Reading and writing run in worker threads. Each call has at most one file open at a time,
+    and holds one of ``files`` while it runs, so no more than that many are open at once.
+    Pieces can be written at the same time, since they never overlap.
 
     Args:
         root: where the torrent's files go
         n_pieces: pieces in the torrent
         resume_path: the resume file for the torrent's data in ``root``
+        files: files open at once, shared with other stores, see :attr:`.Shared.files`
     """
 
-    def __init__(self, root: Path, n_pieces: int, resume_path: Path):
+    def __init__(self, root: Path, n_pieces: int, resume_path: Path, files: anyio.CapacityLimiter):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.n_pieces = n_pieces
         self.resume_path = resume_path
         self.resume_path.parent.mkdir(parents=True, exist_ok=True)
+        self._files = files
+        self._have_lock = anyio.Lock()
+        """Held while saving that we have a piece, see :meth:`.save_have`"""
         self._paths: dict[str, Path] = {}
 
     def load_have(self) -> Bitfield | None:
@@ -44,17 +49,24 @@ class PieceStore:
         except (FileNotFoundError, ValueError):
             return None
 
-    def create_resume(self, have: Bitfield) -> None:
+    async def create_resume(self, have: Bitfield) -> None:
         """Write a new resume file, saying we have these pieces"""
+        async with self._files:
+            await anyio.to_thread.run_sync(self._create_resume, have)
+
+    def _create_resume(self, have: Bitfield) -> None:
         tmp = self.resume_path.with_name(self.resume_path.name + ".tmp")
         tmp.write_bytes(have.bits)
         os.replace(tmp, self.resume_path)
 
-    def save_have(self, index: int) -> None:
-        """
-        Save that we have a piece to the resume file, made by :meth:`.create_resume`.
-        Reads and rewrites the byte holding the piece's bit, so call it from one thread at a time.
-        """
+    async def save_have(self, index: int) -> None:
+        """Save that we have a piece to the resume file, made by :meth:`.create_resume`"""
+        # each save reads and rewrites the byte holding the piece's bit,
+        # so saves of pieces sharing a byte can't overlap
+        async with self._have_lock, self._files:
+            await anyio.to_thread.run_sync(self._save_have, index)
+
+    def _save_have(self, index: int) -> None:
         fd = os.open(self.resume_path, os.O_RDWR)
         try:
             (byte,) = os.pread(fd, 1, index >> 3)
@@ -72,41 +84,49 @@ class PieceStore:
         """Whether any of these files in the torrent are on disk"""
         return any(self.path(full_path).exists() for full_path in full_paths)
 
-    def read_piece(self, piece: V1PieceRange | V2PieceRange) -> list[bytes] | None:
+    async def read_piece(self, piece: V1PieceRange | V2PieceRange) -> list[bytes] | None:
         """
         A piece's data, from the files it covers, with zeros for padfiles,
         or None if any of it isn't on disk.
         v2 pieces come in 16 KiB blocks, since that's how they're checked.
         """
+        async with self._files:
+            return await anyio.to_thread.run_sync(self._read_piece, piece)
+
+    def _read_piece(self, piece: V1PieceRange | V2PieceRange) -> list[bytes] | None:
         try:
             if isinstance(piece, V2PieceRange):
-                data = self.read(piece.full_path, piece.range_start, piece.range_end)
+                data = self._read_file(piece.full_path, piece.range_start, piece.range_end)
                 return [data[i : i + BLOCK_SIZE] for i in range(0, len(data), BLOCK_SIZE)]
             return [
                 (
                     bytes(f.range_end - f.range_start)
                     if f.is_padfile
-                    else self.read(f.full_path, f.range_start, f.range_end)
+                    else self._read_file(f.full_path, f.range_start, f.range_end)
                 )
                 for f in piece.ranges
             ]
         except (FileNotFoundError, EOFError):
             return None
 
-    def write(self, piece: V1PieceRange | V2PieceRange, blocks: list[bytes]) -> None:
+    async def write(self, piece: V1PieceRange | V2PieceRange, blocks: list[bytes]) -> None:
         """Write a verified piece into the files it covers"""
+        async with self._files:
+            await anyio.to_thread.run_sync(self._write_piece, piece, blocks)
+
+    def _write_piece(self, piece: V1PieceRange | V2PieceRange, blocks: list[bytes]) -> None:
         data = memoryview(b"".join(blocks))
         if isinstance(piece, V2PieceRange):
-            self._write(piece.full_path, piece.range_start, data)
+            self._write_file(piece.full_path, piece.range_start, data)
         else:
             pos = 0
             for f in piece.ranges:
                 n = f.range_end - f.range_start
                 if not f.is_padfile:
-                    self._write(f.full_path, f.range_start, data[pos : pos + n])
+                    self._write_file(f.full_path, f.range_start, data[pos : pos + n])
                 pos += n
 
-    def _write(self, full_path: str, offset: int, data: memoryview) -> None:
+    def _write_file(self, full_path: str, offset: int, data: memoryview) -> None:
         path = self.path(full_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -117,7 +137,11 @@ class PieceStore:
         finally:
             os.close(fd)
 
-    def read(self, full_path: str, start: int, end: int) -> bytes:
+    async def read(self, full_path: str, start: int, end: int) -> bytes:
+        async with self._files:
+            return await anyio.to_thread.run_sync(self._read_file, full_path, start, end)
+
+    def _read_file(self, full_path: str, start: int, end: int) -> bytes:
         fd = os.open(self.path(full_path), os.O_RDONLY)
         try:
             chunks = []

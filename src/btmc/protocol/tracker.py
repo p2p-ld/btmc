@@ -57,7 +57,7 @@ async def announce(
 
     Each request is sent once. Trying again is up to the caller, which knows how the tracker
     has been doing. Anything that goes wrong, including the tracker not answering within
-    :attr:`.Config.announce_timeout`, raises a :class:`.TrackerError`,
+    :attr:`.TrackerConfig.announce_timeout`, raises a :class:`.TrackerError`,
     or a :class:`.TrackerRefused` if the tracker answered but refused the announce.
 
     Args:
@@ -68,7 +68,7 @@ async def announce(
     """
     check_url(url)
     try:
-        with anyio.fail_after(config.announce_timeout):
+        with anyio.fail_after(config.trackers.announce_timeout):
             if url.startswith("udp://"):
                 return await _udp_announce(url, request)
             return await _http_announce(url, request, http)

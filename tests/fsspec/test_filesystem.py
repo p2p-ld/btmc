@@ -12,7 +12,7 @@ import fsspec
 import pytest
 from torrent_models import LoadLimits
 
-from btmc.config import Config
+from btmc.config import Config, Connections, PeerConfig, TorrentConfig
 from btmc.fsspec import TorrentFileSystem
 from btmc.utils import torrent_name
 
@@ -128,7 +128,7 @@ def test_zip_chaining(fs_options, torrent):
 @pytest.mark.limits
 def test_torrents_past_the_limits(make_fs, torrent_file, torrent):
     """.torrent files are read with the config's limits, and ones past them aren't found"""
-    config = Config(torrent_limits=LoadLimits(max_pieces=1))
+    config = Config(torrents=TorrentConfig(load_limits=LoadLimits(max_pieces=1)))
     fs = make_fs(torrent_dirs=[torrent_file.parent], config=config)
     assert fs.registry.get(torrent_name(torrent)) is None
     assert make_fs(torrent_dirs=[torrent_file.parent]).registry.get(torrent_name(torrent))
@@ -136,7 +136,8 @@ def test_torrents_past_the_limits(make_fs, torrent_file, torrent):
 
 def test_download_dir_goes_in_config(make_fs, tmp_path):
     """download_dir is kept on the config, replacing its download_dir and nothing else"""
-    config = Config(max_peers=3)
+    config = Config(peers=PeerConfig(connections=Connections(torrent=3)))
     fs = make_fs(download_dir=tmp_path, config=config)
-    assert fs.config == dataclasses.replace(config, download_dir=tmp_path)
+    paths = dataclasses.replace(config.paths, download_dir=tmp_path)
+    assert fs.config == dataclasses.replace(config, paths=paths)
     assert make_fs(config=config).config == config

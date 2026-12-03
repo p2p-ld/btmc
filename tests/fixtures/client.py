@@ -7,6 +7,7 @@ import pytest
 from torrent_models import Torrent
 
 from btmc import Client, Config, TorrentState
+from btmc.config import PathConfig
 
 from .seeders import LtSeeder
 from .tracker import MiniTracker
@@ -17,7 +18,7 @@ __all__ = ["client", "config", "log_dir", "one_torrent", "seeded", "state_dir"]
 @pytest.fixture(autouse=True)
 def state_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
     """
-    The default :attr:`.Config.state_dir`, a new one for each test, so tests never touch
+    The default :attr:`.PathConfig.state_dir`, a new one for each test, so tests never touch
     the real one, or see each other's resume files. Also for configs made inside btmc,
     like the CLI's.
     """
@@ -31,7 +32,7 @@ def log_dir(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Path]:
     """
-    The default :attr:`.Config.log_dir`, a new one for each test, so tests never log
+    The default :attr:`.PathConfig.log_dir`, a new one for each test, so tests never log
     to the real one. The ``btmc`` logger's handlers are closed after each test,
     so one test's logging settings don't carry over to the next.
     """
@@ -46,8 +47,12 @@ def log_dir(
 
 @pytest.fixture
 def config(request: pytest.FixtureRequest, tmp_path: Path, state_dir: Path) -> Config:
-    """Downloads go in ``tmp_path``. Parametrize indirectly with a dict of other settings."""
-    return Config(download_dir=tmp_path, state_dir=state_dir, **getattr(request, "param", {}))
+    """
+    Downloads go in ``tmp_path``. Parametrize indirectly with a dict of the other groups
+    of settings, like ``{"peers": PeerConfig(pipeline_depth=1)}``.
+    """
+    paths = PathConfig(download_dir=tmp_path, state_dir=state_dir)
+    return Config(paths=paths, **getattr(request, "param", {}))
 
 
 @pytest.fixture

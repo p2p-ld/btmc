@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 LOG_FILE = "btmc.log"
-"""The log file's name, in :attr:`.Config.log_dir`"""
+"""The log file's name, in :attr:`.PathConfig.log_dir`"""
 
 
 class BtmcLogger(logging.LoggerAdapter[logging.Logger]):
@@ -61,9 +61,9 @@ def init_logger(
     """
     The logger for a part of btmc, like ``"protocol.swarm"``.
 
-    Without a :attr:`.Config.log_root`, it logs to ``btmc.protocol.swarm``. The first call
+    Without a :attr:`.LogConfig.root`, it logs to ``btmc.protocol.swarm``. The first call
     sets up the ``btmc`` logger with the config's logging settings: to stderr, and to a
-    rotating file in :attr:`.Config.log_dir`, each at its own level. Later calls leave it be.
+    rotating file in :attr:`.PathConfig.log_dir`, each at its own level. Later calls leave it be.
 
     With a log root, like ``"sciop"``, it logs to ``sciop.btmc.protocol.swarm``,
     and nothing is set up, so its logs go wherever that application's do.
@@ -77,8 +77,8 @@ def init_logger(
         console: the rich console to log to stderr through, like one showing progress bars,
             so logs are printed above them
     """
-    if config.log_root is not None:
-        return BtmcLogger(logging.getLogger(f"{config.log_root}.btmc.{name}"), identifier)
+    if config.logging.root is not None:
+        return BtmcLogger(logging.getLogger(f"{config.logging.root}.btmc.{name}"), identifier)
     root = logging.getLogger("btmc")
     if not root.handlers:
         _add_handlers(root, config, console)
@@ -97,16 +97,15 @@ def _add_handlers(root: logging.Logger, config: Config, console: Console | None)
     else:
         stderr = RichHandler(console=console or Console(stderr=True), show_path=False)
         stderr.setFormatter(logging.Formatter("[%(name)s] %(message)s"))
-    stderr.setLevel(config.log_level_stderr)
+    stderr.setLevel(config.logging.level_stderr)
     root.addHandler(stderr)
 
-    if config.log_dir is not None:
-        config.log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = config.paths.log_dir
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
         # opened when the first line is written
-        file = RotatingFileHandler(
-            config.log_dir / LOG_FILE, maxBytes=2**22, backupCount=5, delay=True
-        )
+        file = RotatingFileHandler(log_dir / LOG_FILE, maxBytes=2**22, backupCount=5, delay=True)
         file.setFormatter(logging.Formatter("[%(asctime)s] %(levelname)s [%(name)s]: %(message)s"))
-        file.setLevel(config.log_level_file)
+        file.setLevel(config.logging.level_file)
         root.addHandler(file)
     root.setLevel(min(handler.level for handler in root.handlers))

@@ -16,6 +16,7 @@ from torrent_models.types import FileItem
 from torrent_models.types.v2 import V2PieceRange
 
 from btmc import Config, TorrentState
+from btmc.config import TorrentConfig
 from btmc.exceptions import TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.picker import PieceState
@@ -212,7 +213,7 @@ async def test_disk_error(make_state, torrent, test_data, monkeypatch):
     t = make_state(torrent)
     error = OSError(errno.ENOSPC, "No space left on device")
 
-    def full(*args: object) -> None:
+    async def full(*args: object) -> None:
         raise error
 
     t.store.write = full  # type: ignore[method-assign]
@@ -275,7 +276,7 @@ async def test_checks_wait_for_a_hashing_thread(make_state, torrent, test_data):
     Checks take one of the hashing threads shared by every torrent,
     and pieces whose bits share a byte of the resume file are both saved
     """
-    t = make_state(torrent, Config(hash_threads=1))
+    t = make_state(torrent, Config(torrents=TorrentConfig(hash_threads=1)))
     async with running(t):
         t.want([5, 6])
         async with t.shared.hashing:
@@ -286,6 +287,28 @@ async def test_checks_wait_for_a_hashing_thread(make_state, torrent, test_data):
             assert t.picker.piece_state(6) is PieceState.CHECKING
         await t.fetch([5, 6])
     assert list(make_state(torrent).picker.have) == [5, 6]
+
+
+@pytest.mark.limits
+async def test_writes_wait_for_a_file(make_state, torrent, test_data):
+    """
+    Reading and writing torrents' files takes one of the open files shared by every torrent,
+    so a piece that passes is written once there's one free
+    """
+    t = make_state(torrent, Config(torrents=TorrentConfig(max_open_files=1)))
+    started = anyio.Event()
+    t.add_callback(TorrentStatus.RUNNING, lambda _: started.set())
+    async with running(t):
+        await started.wait()
+        t.want([5])
+        async with t.shared.files:
+            arrive(t, 5, torrent.layout.piece_range(5).read(test_data))
+            with anyio.fail_after(1):
+                while not t.shared.files.statistics().tasks_waiting:
+                    await anyio.sleep(0.01)
+            assert t.picker.piece_state(5) is PieceState.CHECKING
+        await t.fetch([5])
+    assert list(make_state(torrent).picker.have) == [5]
 
 
 async def test_data_on_disk_is_checked(make_state, torrent, test_data):
@@ -313,7 +336,7 @@ async def test_data_on_disk_is_checked(make_state, torrent, test_data):
 async def test_resume_file_is_trusted(make_state, torrent, test_data):
     """With a resume file, the torrent has what it says, and what's on disk isn't checked"""
     t = make_state(torrent)
-    t.store.create_resume(Bitfield.from_pieces(t.n_pieces, [5]))
+    await t.store.create_resume(Bitfield.from_pieces(t.n_pieces, [5]))
     shutil.copytree(test_data, t.store.root, dirs_exist_ok=True)
     t = make_state(torrent)
     checking = Mock()
@@ -403,7 +426,7 @@ async def test_bad_block_found_when_the_piece_passes(make_state, torrent, test_d
     good = torrent.layout.piece_range(5).read(test_data)
     t = make_state(torrent)
     # running would make it, and passing pieces are saved in it
-    t.store.create_resume(t.have)
+    await t.store.create_resume(t.have)
     t.want([5])
     arrive(t, 5, bytes(B) + good[B:], senders=[PEER, OTHER])
     await t._check(ReceivedPiece(5, t._blocks.pop(5)))

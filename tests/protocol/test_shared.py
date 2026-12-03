@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from btmc import Config
+from btmc.config import TrackerConfig
 from btmc.protocol.shared import BanReason, Shared
 from btmc.types import Addr
 
@@ -58,7 +59,7 @@ def test_tracker_backoff():
     up to a limit, and is ready again once it answers
     """
     url = "http://tracker.example/announce"
-    shared = Shared(Config(tracker_backoff=10, max_tracker_backoff=25), PEER_ID)
+    shared = Shared(Config(trackers=TrackerConfig(backoff=10, max_backoff=25)), PEER_ID)
     assert shared.tracker_ready_at(url) == 0
     shared.announced(url, 100, answered=False)
     assert shared.tracker_ready_at(url) == 110

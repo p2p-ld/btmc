@@ -1,6 +1,7 @@
 """What a client's torrents share"""
 
 import json
+import math
 import os
 from dataclasses import dataclass
 from enum import StrEnum
@@ -62,17 +63,23 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
     ):
         self.config = config
         self.peer_id = peer_id
-        self.port = config.port if port is None else port
+        self.port = config.client.port if port is None else port
         self.http = http
-        self.connections = anyio.CapacityLimiter(config.max_connections)
-        """Peer connections across all torrents"""
-        self.announces = anyio.CapacityLimiter(config.announce_concurrency)
+        connections = config.peers.connections.client
+        self.connections = anyio.CapacityLimiter(math.inf if connections is None else connections)
+        """Peer connections across all torrents, once their handshake is read"""
+        self.handshaking = anyio.CapacityLimiter(config.peers.max_handshaking)
+        """Incoming connections waiting for their handshake, across all torrents"""
+        announces = config.trackers.announces.client
+        self.announces = anyio.CapacityLimiter(math.inf if announces is None else announces)
         """Announces in progress across all torrents"""
-        self.hashing = anyio.CapacityLimiter(config.hash_threads)
+        self.hashing = anyio.CapacityLimiter(config.torrents.hash_threads)
         """
         Worker threads hash checking pieces, across all torrents.
         Pass it as the ``limiter`` of ``anyio.to_thread.run_sync``.
         """
+        self.files = anyio.CapacityLimiter(config.torrents.max_open_files)
+        """Torrents' files open at once, across all torrents, see :class:`.PieceStore`"""
         self._banned: set[Addr] = set()
         self._tracker_backoffs: dict[str, _TrackerBackoff] = {}
         self._log = init_logger("protocol.shared", config)
@@ -88,8 +95,11 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
         return addr in self._banned
 
     def is_blocked(self, addr: Addr) -> bool:
-        """Whether an address is in :attr:`.Config.ip_blocklist`, so no torrent connects to it"""
-        return any(addr.ip in net for net in self.config.ip_blocklist)
+        """
+        Whether an address is in :attr:`.ClientConfig.ip_blocklist`,
+        so no torrent connects to it
+        """
+        return any(addr.ip in net for net in self.config.client.ip_blocklist)
 
     def tracker_ready_at(self, url: str) -> float:
         """When torrents can announce to a tracker, which is in the past unless it's backed off"""
@@ -108,12 +118,12 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
         backoff = self._tracker_backoffs.get(url)
         if backoff is None:
             self._tracker_backoffs[url] = _TrackerBackoff(
-                self.config.tracker_backoff, now + self.config.tracker_backoff
+                self.config.trackers.backoff, now + self.config.trackers.backoff
             )
         # other torrents' announces that were already on their way when it went down
         # fail at about the same time, and only the first counts
         elif now >= backoff.retry_at:
-            backoff.wait = min(backoff.wait * 2, self.config.max_tracker_backoff)
+            backoff.wait = min(backoff.wait * 2, self.config.trackers.max_backoff)
             backoff.retry_at = now + backoff.wait
 
     def save(self, path: Path) -> None:

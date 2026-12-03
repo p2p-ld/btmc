@@ -86,14 +86,18 @@ from torrents that don't.
 
 Limits, timeouts, listening, and where torrents go are set with a {class}`.Config`.
 {meth}`.Config.from_toml` reads them from a TOML file, `btmc.toml` in the current directory
-by default, with defaults for anything it leaves out.
+by default, with a table for each group of settings, and defaults for anything it leaves out.
 The CLI and the fsspec filesystem read `btmc.toml` if there is one.
 
 ```toml
-max_connections = 50
-max_peers = 10
+[client]
 listen_host = "0.0.0.0"
 port = 6881
+
+[peers]
+connections = { client = 50, torrent = 10 }
+
+[paths]
 # where torrents go, unless they're given a directory,
 # by default the user cache directory
 download_dir = "~/btmc"

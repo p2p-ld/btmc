@@ -15,5 +15,5 @@
   what's in them, and has async files and how much of each file has been fetched.
 - `btmc mount` mounts a torrent as a directory with FUSE, with zip files in it as directories too,
   and a tag in macOS Finder's Get Info showing what's on disk.
-- {attr}`.Config.download_dir`, where torrents go unless they're given a directory,
+- {attr}`.PathConfig.download_dir`, where torrents go unless they're given a directory,
   defaults to the user cache directory.

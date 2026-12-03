@@ -38,7 +38,7 @@ def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
 def test_fetch_fails_when_the_torrent_does(torrent_file, seeders, tmp_path, monkeypatch):
     """A torrent that stops because something went wrong fails the command, saying what"""
 
-    def full(*args: object) -> None:
+    async def full(*args: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(PieceStore, "write", full)
@@ -96,7 +96,7 @@ def test_fetch_piece_out_of_range(torrent_file, tmp_path):
 def test_torrent_past_the_limits(torrent_file, tmp_path, monkeypatch):
     """The torrent is read with the limits in btmc.toml"""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "btmc.toml").write_text("[torrent_limits]\nmax_pieces = 1\n")
+    (tmp_path / "btmc.toml").write_text("[torrents.load_limits]\nmax_pieces = 1\n")
     result = CliRunner().invoke(
         main, ["fetch", str(torrent_file), str(tmp_path / "dest"), "--no-trackers"]
     )

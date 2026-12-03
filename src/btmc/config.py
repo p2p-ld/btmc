@@ -2,6 +2,7 @@ import dataclasses
 import ipaddress
 import os
 import tomllib
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import IPv4Network, IPv6Network
@@ -10,6 +11,8 @@ from typing import Any, Self
 
 import platformdirs
 from torrent_models import LoadLimits
+
+from btmc import system
 
 CONFIG_FILE = "btmc.toml"
 """Where :meth:`.Config.from_toml` looks by default, in the current directory"""
@@ -40,63 +43,51 @@ class LogLevel(StrEnum):
 
 
 @dataclass
-class Config:
+class Connections:
     """
-    Settings for a :class:`.Client`. Times are in seconds.
-
-    Load them from a TOML file of ``name = value`` pairs with :meth:`.from_toml`.
+    Peer connections open at once, once their handshake is read. ``None`` is no limit.
+    Incoming connections waiting for a handshake are limited by
+    :attr:`.PeerConfig.max_handshaking` instead.
     """
 
-    # ---- listening ----
+    client: int | None = 200
+    """
+    Across all torrents. With the incoming connections waiting for a handshake and the
+    torrents' open files, it's how many file descriptors the client needs: it raises the
+    process's limit to make room for them when it starts. Lowered with a warning if
+    that's more than the system allows (not on Windows).
+    """
+    torrent: int | None = 30
+    """In each torrent"""
+    ip: int | None = 2
+    """
+    From each IP address, in each torrent. More than one, since peers behind a VPN or NAT
+    can share an address.
+    """
+
+
+@dataclass
+class Announces:
+    """Announces in progress at once. ``None`` is no limit."""
+
+    client: int | None = 16
+    """Across all torrents"""
+
+
+@dataclass
+class ClientConfig:
+    """Settings for the :class:`.Client` as a whole"""
 
     listen_host: str | None = None
     """Address to take incoming connections on. ``None`` doesn't listen."""
     port: int = 6881
     """Port to listen on, or 0 for any free port. It's also the port we announce."""
-
-    # ---- limits ----
-
-    max_connections: int = 200
-    """Peer connections across all torrents"""
-    max_peers: int = 30
-    """Peer connections per torrent"""
-    pipeline_depth: int = 32
-    """Requests in flight per peer, in 16 KiB blocks"""
-    announce_concurrency: int = 16
-    """Announces in progress at once, across all torrents"""
-    hash_threads: int = dataclasses.field(default_factory=lambda: os.cpu_count() or 1)
-    """Pieces being hash checked at once, across all torrents. Defaults to the number of CPUs."""
-    max_pieces_checking: int = 16
+    accept_backoff: float = 0.1
     """
-    Pieces per torrent that are complete and waiting for their hash check, held in memory.
-    While this many are, no new piece is started, until the checks catch up.
+    How long to stop taking connections when we're out of what they need,
+    like file descriptors, doubled each time in a row until one is accepted
     """
-    torrent_limits: LoadLimits = dataclasses.field(default_factory=LoadLimits.libtorrent)
-    """
-    Limits on the .torrent files we read, like how many pieces they can have.
-    Defaults to libtorrent's. In TOML it's a table, whose settings replace those defaults
-    one by one, like ``[torrent_limits]`` then ``max_pieces = 100000``.
-    """
-
-    # ---- peers ----
-
-    connect_timeout: float = 10
-    handshake_timeout: float = 10
-    request_timeout: float = 60
-    """How long pending requests can go without a block arriving, before giving up on the peer"""
-    peer_idle_timeout: float = 240
-    """How long a peer can go without sending anything, when we're not waiting on it"""
-    timeout_check_interval: float = 5
-    """How often each peer checks the timeouts above, so how late they can be"""
-    keepalive_interval: float = 60
-    connect_interval: float = 5
-    """How often to look for peers to connect to, when nothing else prompts it"""
-    peer_retry: float = 30
-    """How long to wait before reconnecting to a peer that sent us data and then disconnected"""
-    peer_backoff: float = 15
-    """How long to wait before retrying a peer that failed, doubled for each failure in a row"""
-    max_peer_failures: int = 5
-    """Failures in a row before giving up on a peer"""
+    max_accept_backoff: float = 10
     ip_blocklist: list[IPv4Network | IPv6Network] = dataclasses.field(
         default_factory=lambda: [ipaddress.ip_network(net) for net in DEFAULT_IP_BLOCKLIST]
     )
@@ -106,34 +97,14 @@ class Config:
     setting it replaces those, so include them to add to them.
     """
 
-    # ---- trackers ----
+    def __post_init__(self) -> None:
+        # networks come from TOML as strings, raising ValueError for ones like 10.0.0.1/8
+        self.ip_blocklist = [ipaddress.ip_network(net) for net in self.ip_blocklist]
 
-    announce_timeout: float = 15
-    """
-    How long one announce can take, from looking up the tracker to its answer.
-    Each request is sent once: a tracker that doesn't answer in time is backed off.
-    """
-    announce_retry: float = 300
-    """How long to wait before announcing again when a tracker refused, or didn't say"""
-    tracker_backoff: float = 15
-    """
-    How long every torrent waits before announcing to a tracker that didn't answer,
-    doubled for each failure in a row
-    """
-    max_tracker_backoff: float = 3600
-    min_announce_interval: float = 60
-    """The shortest wait between announces. A tracker that asks for a longer one gets it."""
-    max_announce_interval: float = 86400
-    """
-    The longest wait between announces, so a tracker that asks for a huge one
-    doesn't stop us announcing to it
-    """
-    stopped_announce_timeout: float = 5
-    """How long to wait for trackers when announcing that we stopped"""
-    numwant: int = 50
-    """Peers to ask trackers for"""
 
-    # ---- state ----
+@dataclass
+class PathConfig:
+    """Where things are kept"""
 
     download_dir: Path = dataclasses.field(
         default_factory=lambda: platformdirs.user_cache_path("btmc")
@@ -155,16 +126,6 @@ class Config:
     """
     state_file: Path | None = None
     """Where to keep state between runs, like banned peers. ``None`` keeps nothing."""
-
-    # ---- logging ----
-
-    log_root: str | None = None
-    """
-    The logger of an application that sets up its own logging, like ``"sciop"``, to log
-    under, ignoring the settings below. See :func:`.init_logger`.
-    """
-    log_level_stderr: LogLevel = LogLevel.WARNING
-    log_level_file: LogLevel = LogLevel.INFO
     log_dir: Path | None = dataclasses.field(
         default_factory=lambda: platformdirs.user_log_path("btmc")
     )
@@ -183,16 +144,189 @@ class Config:
             self.state_file = Path(self.state_file)
         if isinstance(self.log_dir, str):
             self.log_dir = Path(self.log_dir).expanduser()
-        # and levels in any case
-        self.log_level_stderr = LogLevel(self.log_level_stderr.upper())
-        self.log_level_file = LogLevel(self.log_level_file.upper())
-        # and networks as strings, raising ValueError for ones like 10.0.0.1/8
-        self.ip_blocklist = [ipaddress.ip_network(net) for net in self.ip_blocklist]
-        # and tables as dicts
-        if isinstance(self.torrent_limits, dict):
-            self.torrent_limits = dataclasses.replace(
-                LoadLimits.libtorrent(), **self.torrent_limits
+
+
+@dataclass
+class TorrentConfig:
+    """Settings for checking each torrent's pieces, and for reading .torrent files"""
+
+    hash_threads: int = dataclasses.field(default_factory=lambda: os.cpu_count() or 1)
+    """Pieces being hash checked at once, across all torrents. Defaults to the number of CPUs."""
+    max_open_files: int = 40
+    """
+    Torrents' files open at once, to read or write pieces, across all torrents.
+    More reads and writes wait for one to finish. Defaults to libtorrent's.
+    """
+    max_pieces_checking: int = 16
+    """
+    Pieces per torrent that are complete and waiting for their hash check, held in memory.
+    While this many are, no new piece is started, until the checks catch up.
+    """
+    load_limits: LoadLimits = dataclasses.field(default_factory=LoadLimits.libtorrent)
+    """
+    Limits on the .torrent files we read, like how many pieces they can have.
+    Defaults to libtorrent's. In TOML it's a table, whose settings replace those defaults
+    one by one, like ``[torrents.load_limits]`` then ``max_pieces = 100000``.
+    """
+
+    def __post_init__(self) -> None:
+        if isinstance(self.load_limits, dict):
+            self.load_limits = dataclasses.replace(LoadLimits.libtorrent(), **self.load_limits)
+
+
+@dataclass
+class SwarmConfig:
+    """Settings for how each torrent's :class:`.Swarm` picks peers to connect to"""
+
+    connect_interval: float = 5
+    """How often to look for peers to connect to, when nothing else prompts it"""
+    retry: float = 30
+    """How long to wait before reconnecting to a peer that sent us data and then disconnected"""
+    backoff: float = 15
+    """How long to wait before retrying a peer that failed, doubled for each failure in a row"""
+    max_failures: int = 5
+    """Failures in a row before giving up on a peer"""
+
+
+@dataclass
+class PeerConfig:
+    """Settings for each :class:`.Peer`"""
+
+    connect_timeout: float = 10
+    handshake_timeout: float = 10
+    request_timeout: float = 60
+    """How long pending requests can go without a block arriving, before giving up on the peer"""
+    idle_timeout: float = 240
+    """How long a peer can go without sending anything, when we're not waiting on it"""
+    timeout_check_interval: float = 5
+    """How often each peer checks the timeouts above, so how late they can be"""
+    keepalive_interval: float = 60
+    pipeline_depth: int = 32
+    """Requests in flight per peer, in 16 KiB blocks"""
+    connections: Connections = dataclasses.field(default_factory=Connections)
+    max_handshaking: int = 20
+    """
+    Incoming connections waiting for their handshake, across all torrents.
+    While this many are, no more are accepted: they wait to be, queued by the system.
+    Kept apart from :attr:`.connections`, so connections that never send a handshake
+    can't take places from peers that do.
+    """
+
+    def __post_init__(self) -> None:
+        if isinstance(self.connections, dict):
+            self.connections = Connections(**self.connections)
+
+
+@dataclass
+class TrackerConfig:
+    """Settings for announcing to trackers"""
+
+    announce_timeout: float = 15
+    """
+    How long one announce can take, from looking up the tracker to its answer.
+    Each request is sent once: a tracker that doesn't answer in time is backed off.
+    """
+    announce_retry: float = 300
+    """How long to wait before announcing again when a tracker refused, or didn't say"""
+    backoff: float = 15
+    """
+    How long every torrent waits before announcing to a tracker that didn't answer,
+    doubled for each failure in a row
+    """
+    max_backoff: float = 3600
+    min_interval: float = 60
+    """The shortest wait between announces. A tracker that asks for a longer one gets it."""
+    max_interval: float = 86400
+    """
+    The longest wait between announces, so a tracker that asks for a huge one
+    doesn't stop us announcing to it
+    """
+    stopped_timeout: float = 5
+    """How long to wait for trackers when announcing that we stopped"""
+    numwant: int = 50
+    """Peers to ask trackers for"""
+    announces: Announces = dataclasses.field(default_factory=Announces)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.announces, dict):
+            self.announces = Announces(**self.announces)
+
+
+@dataclass
+class LogConfig:
+    """Settings for logging. Log files go in :attr:`.PathConfig.log_dir`."""
+
+    root: str | None = None
+    """
+    The logger of an application that sets up its own logging, like ``"sciop"``, to log
+    under, ignoring the settings below. See :func:`.init_logger`.
+    """
+    level_stderr: LogLevel = LogLevel.WARNING
+    level_file: LogLevel = LogLevel.INFO
+
+    def __post_init__(self) -> None:
+        # levels come from TOML in any case
+        self.level_stderr = LogLevel(self.level_stderr.upper())
+        self.level_file = LogLevel(self.level_file.upper())
+
+
+@dataclass
+class Config:
+    """
+    Settings for a :class:`.Client`, in groups. Times are in seconds.
+
+    Load them from a TOML file with :meth:`.from_toml`, with a table for each group,
+    like ``[peers]`` then ``idle_timeout = 120``.
+    """
+
+    client: ClientConfig = dataclasses.field(default_factory=ClientConfig)
+    paths: PathConfig = dataclasses.field(default_factory=PathConfig)
+    torrents: TorrentConfig = dataclasses.field(default_factory=TorrentConfig)
+    swarm: SwarmConfig = dataclasses.field(default_factory=SwarmConfig)
+    peers: PeerConfig = dataclasses.field(default_factory=PeerConfig)
+    trackers: TrackerConfig = dataclasses.field(default_factory=TrackerConfig)
+    logging: LogConfig = dataclasses.field(default_factory=LogConfig)
+
+    def __post_init__(self) -> None:
+        # groups come from TOML as tables
+        for field in dataclasses.fields(self):
+            if isinstance(value := getattr(self, field.name), dict):
+                assert isinstance(field.type, type)
+                setattr(self, field.name, field.type(**value))
+        self._clamp_connections()
+
+    @property
+    def total_file_descriptors(self) -> int | None:
+        """
+        The most file descriptors the client can have open: peer connections,
+        incoming connections waiting for their handshake, and torrents' open files.
+        None if connections aren't limited.
+        """
+        client = self.peers.connections.client
+        if client is None:
+            return None
+        return client + self.peers.max_handshaking + self.torrents.max_open_files
+
+    def _clamp_connections(self) -> None:
+        """
+        Ensure that :attr:`.total_max_descriptors` is below the hard limit on open files,
+        which is the most the client can raise the process's limit to when it starts.
+        If it isn't, clamp the connections to what's left.
+        """
+        files = system.max_open_files()
+        total = self.total_file_descriptors
+        if files is not None and (total is None or total > files):
+            most = max(1, files - self.peers.max_handshaking - self.torrents.max_open_files)
+            warnings.warn(
+                f"connections.client is {self.peers.connections.client}, "
+                f"but only {files} files can be open, "
+                f"with {self.peers.max_handshaking} waiting for a handshake and "
+                f"{self.torrents.max_open_files} of torrents' files, "
+                f"so it has been clamped to {most}",
+                stacklevel=4,
             )
+            connections = dataclasses.replace(self.peers.connections, client=most)
+            self.peers = dataclasses.replace(self.peers, connections=connections)
 
     @classmethod
     def from_toml(cls, path: Path | str | None = None, **settings: Any) -> Self:
@@ -202,7 +336,10 @@ class Config:
         Args:
             path: the file. By default, ``btmc.toml`` in the current directory if there is one,
                 and all defaults if there isn't.
-            settings: settings to use instead of the file's
+            settings: settings to use instead of the file's, as tables, like
+                ``logging={"level_stderr": "debug"}``. A dict is merged into the file's
+                table, keeping its other settings; a group, like ``ClientConfig(port=0)``,
+                replaces the whole table.
         """
         if path is None:
             path = Path(CONFIG_FILE)
@@ -210,7 +347,15 @@ class Config:
                 return cls(**settings)
         with open(path, "rb") as f:
             values = tomllib.load(f)
-        unknown = values.keys() - {f.name for f in dataclasses.fields(cls)}
-        if unknown:
-            raise ValueError(f"unknown settings in {path}: {', '.join(sorted(unknown))}")
-        return cls(**{**values, **settings})
+        return cls(**_merge_dicts(values, settings))
+
+
+def _merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """``base`` with ``override``'s values in place, merging tables into tables"""
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged

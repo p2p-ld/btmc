@@ -73,7 +73,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
       and closes itself
     - one per tracker and info hash, announcing while anything is wanted
     - one per known peer given as a host name, looking it up
-    - a heartbeat, every :attr:`.Config.connect_interval`, for what depends on time:
+    - a heartbeat, every :attr:`.SwarmConfig.connect_interval`, for what depends on time:
       retrying peers whose backoff has run out, and giving up connections
       other torrents are waiting for
 
@@ -165,7 +165,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
                             self.add_candidate(addr, info_hash)
                     self._connect(anyio.current_time())
                     while True:
-                        await anyio.sleep(self.config.connect_interval)
+                        await anyio.sleep(self.config.swarm.connect_interval)
                         self._heartbeat(anyio.current_time())
         finally:
             self._tg = None
@@ -183,7 +183,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         with anyio.CancelScope(shield=True):
             if self._tg is not None:
                 await self._stopped.wait()
-            with anyio.move_on_after(self.config.stopped_announce_timeout):
+            with anyio.move_on_after(self.config.trackers.stopped_timeout):
                 async with anyio.create_task_group() as tg:
                     for url, info_hash in list(self.announced):
                         tg.start_soon(self._announce_stopped, url, info_hash)
@@ -195,7 +195,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         Take an incoming connection, whose handshake was read already.
         False if we don't want it. Raises PeerError if we can't accept the handshake.
         """
-        if not self._should_connect(addr):
+        if not self._should_connect(addr, incoming=True):
             return False
         now = anyio.current_time()
         self._start_peer(
@@ -210,7 +210,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
     def _connect(self, now: float) -> None:
         """Connect to the candidates that are ready, while we want more connections"""
         for addr, info_hash in self._ready_candidates(now):
-            if self._should_connect(addr):
+            if self._should_connect(addr, incoming=False):
                 self._start_peer(Peer(addr, info_hash, self.n_pieces, self.shared, now))
 
     def _give_up_connections(self) -> None:
@@ -236,7 +236,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
     async def _resolve_candidate(self, name: DomainAddr, info_hashes: Sequence[bytes]) -> None:
         """Look up a peer given by host name, and add the address it points to as a candidate"""
         try:
-            with anyio.fail_after(self.config.connect_timeout):
+            with anyio.fail_after(self.config.peers.connect_timeout):
                 addr = await name.resolve()
         # including the TimeoutError from fail_after
         except OSError as e:
@@ -261,15 +261,20 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         if peer.close_reason is not None and peer.close_reason.ban:
             self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
         candidate = self._candidates.get(peer.addr)
-        if candidate is None or not peer.penalize:
+        if candidate is None:
             return
-        if peer.received:
+        if peer.close_reason is CloseReason.OUT_OF_RESOURCES:
+            # not the peer's fault, but trying it again at once would fail the same way
+            candidate.retry_at = now + self.config.swarm.retry
+        elif not peer.penalize:
+            return
+        elif peer.received:
             candidate.failures = 0
-            candidate.retry_at = now + self.config.peer_retry
+            candidate.retry_at = now + self.config.swarm.retry
         else:
             candidate.failures += 1
-            candidate.retry_at = now + self.config.peer_backoff * 2**candidate.failures
-            if candidate.failures > self.config.max_peer_failures:
+            candidate.retry_at = now + self.config.swarm.backoff * 2**candidate.failures
+            if candidate.failures > self.config.swarm.max_failures:
                 del self._candidates[peer.addr]
 
     def _ready_candidates(self, now: float) -> list[tuple[Addr, bytes]]:
@@ -287,12 +292,32 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             connect.append((addr, c.info_hashes[c.failures % len(c.info_hashes)]))
         return connect
 
-    def _should_connect(self, addr: Addr) -> bool:
-        """Whether to open a connection with a peer, whichever side starts it"""
+    def _should_connect(self, addr: Addr, *, incoming: bool) -> bool:
+        """
+        Whether to have a connection with a peer.
+
+        Considers:
+        - if we want any pieces
+        - the per-torrent connection limits
+        - per-IP connection limits
+        - whether we are already connected to this address
+        - whether the IP is banned.
+
+        For outgoing connections, we use the client connection limiter as a queue,
+        so we ignore the connection limiter when considering if we should connect.
+        An incoming one is open already, so it needs a place now,
+        and shouldn't hold an idle connection while it waits.
+        So if incoming is ``True``, then we only should only promote the currently-open
+        handshaking connection to a peer connection if we have room for it,
+        otherwise we should drop it.
+        """
+        limit = self.config.peers.connections
         return (
             self._tg is not None
             and self.picker.n_wanted > 0
-            and len(self.peers) < self.config.max_peers
+            and (limit.torrent is None or len(self.peers) < limit.torrent)
+            and (limit.ip is None or sum(a.ip == addr.ip for a in self.peers) < limit.ip)
+            and (not incoming or self.shared.connections.available_tokens > 0)
             and addr not in self.peers
             and not self.shared.is_banned(addr)
         )
@@ -379,7 +404,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         """Request blocks until the peer's pipeline is full or it has nothing we want"""
         if peer.choked or not peer.interested or peer.closed:
             return
-        while len(peer.requests) < self.config.pipeline_depth:
+        while len(peer.requests) < self.config.peers.pipeline_depth:
             block = self.picker.pick(peer.has)
             if block is None:
                 if not peer.requests:
@@ -425,7 +450,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             self._log.info("%s refused %s: %r", url, info_hash.hex(), str(e))
             now = anyio.current_time()
             self.shared.announced(url, now)
-            return now + self.config.announce_retry
+            return now + self.config.trackers.announce_retry
         except TrackerError as e:
             self._log.info("announce to %s failed: %s", url, e)
             self.shared.announced(url, anyio.current_time(), answered=False)
@@ -442,10 +467,10 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
                 self.add_candidate(addr, info_hash)
             self._connect(now)
         if response.interval is None:
-            return now + self.config.announce_retry
+            return now + self.config.trackers.announce_retry
         return now + min(
-            max(response.interval, self.config.min_announce_interval),
-            self.config.max_announce_interval,
+            max(response.interval, self.config.trackers.min_interval),
+            self.config.trackers.max_interval,
         )
 
     async def _announce_stopped(self, url: str, info_hash: bytes) -> None:
@@ -470,7 +495,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             downloaded=self._downloaded,
             left=max(left, 0),
             event=event,
-            numwant=self.config.numwant,
+            numwant=self.config.trackers.numwant,
         )
 
     def _checked_trackers(self, tiers: list[list[str]]) -> list[str]:
