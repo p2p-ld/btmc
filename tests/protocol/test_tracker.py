@@ -3,6 +3,7 @@ import struct
 from unittest.mock import MagicMock
 
 import anyio
+import httpx
 import pytest
 from anyio.abc import SocketAttribute
 
@@ -117,12 +118,12 @@ def test_url_bad(url):
 @pytest.mark.parametrize("status", [200, 204, 301, 404, 500])
 @pytest.mark.validation
 async def test_only_http_200_is_an_answer(status):
-    answer = MagicMock(status_code=status, headers={})
+    answer = MagicMock(httpx.Response, status_code=status, headers={}, next_request=None)
     answer.aiter_raw.return_value.__aiter__.return_value = [
         b"d8:intervali60e5:peers6:\x7f\x00\x00\x01\x1a\xe1e"
     ]
-    http = MagicMock()
-    http.stream.return_value.__aenter__.return_value = answer
+    http = MagicMock(httpx.AsyncClient)
+    http.send.return_value = answer
     url = "http://tracker.example/announce"
     if status == 200:
         response = await announce(url, REQUEST, config=Config(), http=http)
@@ -138,12 +139,13 @@ async def test_http_answer_size(gzipped):
     """An HTTP tracker's answer is limited in size, after unpacking it if it's gzipped"""
     peers = bytes([127, 0, 0, 1, 0x1A, 0xE1]) * 100
     body = b"d8:intervali60e5:peers600:" + peers + b"e"
-    answer = MagicMock(status_code=200, headers={"Content-Encoding": "gzip"} if gzipped else {})
+    headers = {"Content-Encoding": "gzip"} if gzipped else {}
+    answer = MagicMock(httpx.Response, status_code=200, headers=headers, next_request=None)
     answer.aiter_raw.return_value.__aiter__.return_value = [
         gzip.compress(body) if gzipped else body
     ]
-    http = MagicMock()
-    http.stream.return_value.__aenter__.return_value = answer
+    http = MagicMock(httpx.AsyncClient)
+    http.send.return_value = answer
     url = "http://tracker.example/announce"
     config = Config(trackers=TrackerConfig(max_response_size=len(body)))
     response = await announce(url, REQUEST, config=config, http=http)
@@ -155,9 +157,44 @@ async def test_http_answer_size(gzipped):
 
 @pytest.mark.limits
 async def test_http_unknown_encoding():
-    answer = MagicMock(status_code=200, headers={"Content-Encoding": "br"})
+    answer = MagicMock(
+        httpx.Response, status_code=200, headers={"Content-Encoding": "br"}, next_request=None
+    )
     answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
-    http = MagicMock()
-    http.stream.return_value.__aenter__.return_value = answer
+    http = MagicMock(httpx.AsyncClient)
+    http.send.return_value = answer
     with pytest.raises(TrackerError):
         await announce("http://tracker.example/announce", REQUEST, config=Config(), http=http)
+
+
+@pytest.mark.limits
+async def test_http_redirects():
+    """Redirects are followed up to the limit, without reading their bodies"""
+    moved = httpx.Request("GET", "http://moved.example/announce")
+    redirect = MagicMock(httpx.Response, status_code=301, headers={}, next_request=moved)
+    answer = MagicMock(httpx.Response, status_code=200, headers={}, next_request=None)
+    answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
+    http = MagicMock(httpx.AsyncClient)
+    url = "http://tracker.example/announce"
+    config = Config(trackers=TrackerConfig(max_redirects=2))
+
+    http.send.side_effect = [redirect, redirect, answer]
+    assert await announce(url, REQUEST, config=config, http=http) == AnnounceResponse(60, [])
+    assert http.send.call_args.args == (moved,)
+    redirect.aiter_raw.assert_not_called()
+
+    http.send.side_effect = [redirect, redirect, redirect, answer]
+    with pytest.raises(TrackerError):
+        await announce(url, REQUEST, config=config, http=http)
+
+
+@pytest.mark.validation
+async def test_http_redirect_checked():
+    """A redirect to a url we wouldn't announce to isn't followed"""
+    moved = httpx.Request("GET", "http://tracker.example:0/announce")
+    redirect = MagicMock(httpx.Response, status_code=301, headers={}, next_request=moved)
+    http = MagicMock(httpx.AsyncClient)
+    http.send.return_value = redirect
+    with pytest.raises(TrackerError):
+        await announce("http://tracker.example/announce", REQUEST, config=Config(), http=http)
+    http.send.assert_called_once()
