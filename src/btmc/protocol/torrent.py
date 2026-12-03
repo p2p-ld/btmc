@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import math
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from enum import Enum
+from enum import StrEnum, auto
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import anyio
+from anyio.abc import TaskStatus
 from anyio.streams.buffered import BufferedByteStream
+from anyio.streams.memory import MemoryObjectSendStream
 from torrent_models import Torrent
 
-from btmc.callbacks import CallbackMixin
 from btmc.exceptions import PieceMissing, TorrentErrored, TorrentStopped
 from btmc.logging import init_logger
+from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import Bitfield, Handshake
-from btmc.protocol.picker import PiecePicker, PieceState
+from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
 from btmc.protocol.swarm import Swarm
 from btmc.storage import PieceStore
@@ -27,32 +30,26 @@ from btmc.types import Addr, AnyAddr, Block, BlockOffset, PieceIndex
 from btmc.utils import torrent_name
 
 
-class TorrentStatus(Enum):
-    """
-    What a torrent is doing.
+class TorrentState(StrEnum):
+    """What a torrent is doing"""
 
-    (the naming sort of sucks here, having both torrent status and state,
-    but also we want to separate the notion of the torrent itself,
-    which is :class:`torrent_models.Torrent` ,
-    and its state within the client)
-    """
-
-    CHECKING = "checking"
+    CHECKING = auto()
     """Checking the data already on disk, since there's no resume file"""
-    RUNNING = "running"
+    RUNNING = auto()
     """Fetching whatever is wanted"""
-    STOPPING = "stopping"
+    STOPPING = auto()
     """
-    Stopping, with :meth:`.TorrentState.stop` or by its client stopping: connections are closed,
-    whoever was waiting for pieces has been told, and trackers are being told
+    Stopping, with :meth:`.TorrentHandle.stop`, by its client stopping, or because something
+    went wrong: connections are closed, whoever was waiting for pieces has been told,
+    and trackers are being told
     """
-    STOPPED = "stopped"
-    """Not running: not started yet, or stopped with :meth:`.TorrentState.stop` or by its client"""
-    ERRORED = "errored"
-    """Stopped because something went wrong, which is in :attr:`.TorrentState._error`"""
+    STOPPED = auto()
+    """Not running: not started yet, or stopped with :meth:`.TorrentHandle.stop` or by its client"""
+    ERRORED = auto()
+    """Stopped because something went wrong, which is in :attr:`.TorrentHandle._error`"""
 
 
-class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
+class TorrentHandle(Stateful[TorrentState, Never]):
     """
     One torrent being fetched.
 
@@ -68,10 +65,10 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
     is checked before anything is fetched.
 
     Whatever goes wrong while it runs, like a disk that's full, stops it:
-    its :attr:`.status` becomes :attr:`.TorrentStatus.ERRORED`, and :meth:`.run`, and whoever is
+    its :attr:`.state` ends up :attr:`.TorrentState.ERRORED`, and :meth:`.run`, and whoever is
     waiting for pieces, raise a :class:`.TorrentErrored` saying what went wrong.
-    Callbacks added for a status with :meth:`.add_callback` are called with the torrent
-    when it enters that status.
+    Callbacks added for a state with :meth:`.add_callback` are called with the torrent
+    when it enters that state.
 
     Args:
         torrent: the torrent
@@ -96,24 +93,20 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         self.name = torrent_name(torrent)
         self.shared = shared
         self._log = init_logger("protocol.torrent", shared.config, self.name)
-        super().__init__(TorrentStatus)
+        super().__init__(TorrentState.STOPPED)
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         resume_path = shared.config.paths.state_dir / "resume" / self.name / f"{root_key}.have"
         self.store = PieceStore(root, self.n_pieces, resume_path, shared.files)
         self.smart_ban = SmartBan()
         self._blocks: dict[PieceIndex, dict[BlockOffset, tuple[bytes, Addr]]] = {}
         """The blocks of pieces being downloaded or waiting to be checked, and who sent them"""
-        self._to_check, self._checks = anyio.create_memory_object_stream[PieceIndex](math.inf)
 
-        self.status = TorrentStatus.STOPPED
         self._error: Exception | None = None
-        """The exception that made us :attr:`.TorrentStatus.ERRORED`"""
+        """What went wrong, which makes it :attr:`.TorrentState.ERRORED` once it's stopped"""
         self._run_scope = anyio.CancelScope()
-        self._stopped = anyio.Event()
         self.picker = PiecePicker(self.layout, shared.config, self.store.load_have())
-        self.picker.add_callback(PieceState.CHECKING, self._queue_check)
         self.swarm = Swarm(torrent, self.picker, shared, trackers=trackers, known_peers=known_peers)
-        self.swarm.add_callback("block", self._block_arrived)
+        self.swarm.add_callback(Event.BLOCK, self._block_arrived)
         self.info_hashes = self.swarm.info_hashes
 
         self.downloaded = 0
@@ -147,13 +140,13 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
             with anyio.fail_after(timeout):
                 await self.picker.wait(pieces if pieces is not None else range(self.n_pieces))
         except PieceMissing as e:
-            # run() sets the status before it closes the picker
-            if self.status in (TorrentStatus.STOPPING, TorrentStatus.STOPPED):
-                raise TorrentStopped(f"{self.name} was stopped before the pieces arrived") from None
-            if self.status is TorrentStatus.ERRORED:
+            # run() sets the error and the state before it closes the picker
+            if self._error is not None:
                 raise TorrentErrored(
                     f"something went wrong with {self.name}: {self._error!r}"
                 ) from self._error
+            if self.state in (TorrentState.STOPPING, TorrentState.STOPPED):
+                raise TorrentStopped(f"{self.name} was stopped before the pieces arrived") from None
             raise TorrentErrored(f"something went wrong with {self.name}: {e!r}") from e
 
     async def read(self, path: str, start: int, end: int) -> bytes:
@@ -186,13 +179,12 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
                 # this formulation is a little awkward and unclearly written but works for now.
                 # clean up in a general checking refactor
                 if self.store.load_have() is None:
-                    self.status = TorrentStatus.CHECKING
-                    self._call(TorrentStatus.CHECKING, self)
+                    self._set_state(TorrentState.CHECKING)
                     await self._check_disk()
-                self.status = TorrentStatus.RUNNING
-                self._call(TorrentStatus.RUNNING, self)
                 async with anyio.create_task_group() as tg:
-                    tg.start_soon(self._check_loop)
+                    await tg.start(self._check_loop)
+                    # whoever's waiting for it to run wakes up once the swarm is running too
+                    self._set_state(TorrentState.RUNNING)
                     await self.swarm.run()
                     # swarm.run returns when it is closed,
                     # and since we can't run without the swarm,
@@ -201,18 +193,10 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         except Exception as e:
             self._error = e
         finally:
-            self.status = TorrentStatus.STOPPING if self._error is None else TorrentStatus.ERRORED
-            self._call(self.status, self)
-
+            self._set_state(TorrentState.STOPPING)
             self.picker.close()
-            self._to_check.close()
-            self._checks.close()
             await self.swarm.stop()
-
-            if self.status is TorrentStatus.STOPPING:
-                self.status = TorrentStatus.STOPPED
-                self._call(TorrentStatus.STOPPED, self)
-            self._stopped.set()
+            self._set_state(TorrentState.STOPPED if self._error is None else TorrentState.ERRORED)
 
         if self._error is not None:
             raise TorrentErrored(
@@ -225,8 +209,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         Does nothing if it's stopped already.
         """
         self._run_scope.cancel()
-        await self._stopped.wait()
-        self._stopped = anyio.Event()
+        await self.wait_state(TorrentState.STOPPED, TorrentState.ERRORED)
 
     def accept_connection(
         self, connection: BufferedByteStream, addr: Addr, handshake: Handshake
@@ -259,17 +242,34 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         if self.picker.received(block):
             self._blocks.setdefault(block.piece, {})[block.begin] = (data, sender)
 
-    def _queue_check(self, pieces: list[PieceIndex]) -> None:
+    @staticmethod
+    def _queue_check(
+        to_check: MemoryObjectSendStream[PieceIndex], pieces: list[PieceIndex]
+    ) -> None:
         # this runs before the piece's last block is stored,
         # but the check loop only gets to it afterwards, in its own task
         for index in pieces:
-            self._to_check.send_nowait(index)
+            to_check.send_nowait(index)
 
-    async def _check_loop(self) -> None:
-        """Check complete pieces as they come, as many at once as the client's hashing allows"""
-        async with anyio.create_task_group() as tg:
-            async for index in self._checks:
-                tg.start_soon(self._check, ReceivedPiece(index, self._blocks.pop(index, {})))
+    async def _check_loop(
+        self, *, task_status: TaskStatus[None] = anyio.TASK_STATUS_IGNORED
+    ) -> None:
+        """
+        Check complete pieces as they come, as many at once as the client's hashing allows
+        """
+        to_check, checks = anyio.create_memory_object_stream[PieceIndex](math.inf)
+        queue_check = functools.partial(self._queue_check, to_check)
+        self.picker.add_callback(Event.PIECES_ARRIVED, queue_check)
+        try:
+            with to_check, checks:
+                # delay the caller returning until we have the event streams created and registered
+                task_status.started()
+                async with anyio.create_task_group() as tg:
+                    async for index in checks:
+                        piece = ReceivedPiece(index, self._blocks.pop(index, {}))
+                        tg.start_soon(self._check, piece)
+        finally:
+            self.picker.remove_callback(Event.PIECES_ARRIVED, queue_check)
 
     async def _check(self, piece: ReceivedPiece) -> None:
         """Check a complete piece against its hash, write it if it's good, and record which"""
