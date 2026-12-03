@@ -71,7 +71,7 @@ async def announce(
     try:
         with anyio.fail_after(config.trackers.announce_timeout):
             if url.startswith("udp://"):
-                return await _udp_announce(url, request)
+                return await _udp_announce(url, request, config.trackers.max_ignored_packets)
             return await _http_announce(url, request, http, config.trackers)
     except (httpx.HTTPError, OSError) as e:
         raise TrackerError(f"announce to {url} failed: {e!r}") from e
@@ -133,31 +133,36 @@ async def _http_announce(
             return announced
 
 
-async def _udp_announce(url: str, request: AnnounceRequest) -> AnnounceResponse:
+async def _udp_announce(url: str, request: AnnounceRequest, max_ignored: int) -> AnnounceResponse:
     """BEP 15, for a url :func:`.check_url` passed, so it has a host and port"""
     parts = urlsplit(url)
     assert parts.hostname is not None and parts.port is not None
     async with await anyio.create_connected_udp_socket(parts.hostname, parts.port) as sock:
         ipv6 = sock.extra(SocketAttribute.family) == socket.AF_INET6
         txid = secrets.randbits(32)
-        connected = await _udp_call(sock, txid, Connect().to_udp(txid), Connected, ipv6)
+        connect = Connect().to_udp(txid)
+        connected = await _udp_call(sock, txid, connect, Connected, ipv6, max_ignored)
         txid = secrets.randbits(32)
         packet = request.to_udp(connected.connection_id, txid)
-        return await _udp_call(sock, txid, packet, AnnounceResponse, ipv6)
+        return await _udp_call(sock, txid, packet, AnnounceResponse, ipv6, max_ignored)
 
 
 async def _udp_call[R: UDPResponse](
-    sock: ConnectedUDPSocket, transaction_id: int, packet: bytes, expect: type[R], ipv6: bool
+    sock: ConnectedUDPSocket,
+    transaction_id: int,
+    packet: bytes,
+    expect: type[R],
+    ipv6: bool,
+    max_ignored: int,
 ) -> R:
     """
-    Send a request once, and wait for its answer. Packets that are malformed,
-    for other transactions, or of the wrong kind are skipped, since anyone can send
-    a UDP packet that looks like it's from the tracker.
+    Send a request once, and wait for its answer.
+    Process up to `max_ignored` packets, so a malicious tracker doesn't burn CPU.
     FIXME: Waits forever if no answer comes, so it must be called under a timeout,
     like the one around the whole announce in :func:`.announce`.
     """
     await sock.send(packet)
-    while True:
+    for _ in range(max_ignored + 1):
         try:
             answered, response = decode_udp(await sock.receive(), ipv6)
         except TrackerError:
@@ -168,3 +173,4 @@ async def _udp_call[R: UDPResponse](
             raise TrackerRefused(response.reason)
         if isinstance(response, expect):
             return response
+    raise TrackerError(f"tracker sent over {max_ignored} invalid packets")
