@@ -245,6 +245,8 @@ class TrackerConfig:
     """How long to wait for trackers when announcing that we stopped"""
     numwant: int = 50
     """Peers to ask trackers for"""
+    max_response_size: int = 1024 * 1024
+    """The most bytes an HTTP tracker's answer can be, unpacked if it's compressed"""
     announces: Announces = dataclasses.field(default_factory=Announces)
 
     def __post_init__(self) -> None:

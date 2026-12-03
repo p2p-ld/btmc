@@ -3,6 +3,7 @@
 import contextlib
 import secrets
 import socket
+import zlib
 from urllib.parse import urlsplit
 
 import anyio
@@ -71,24 +72,52 @@ async def announce(
         with anyio.fail_after(config.trackers.announce_timeout):
             if url.startswith("udp://"):
                 return await _udp_announce(url, request)
-            return await _http_announce(url, request, http)
+            return await _http_announce(url, request, http, config.trackers.max_response_size)
     except (httpx.HTTPError, OSError) as e:
         raise TrackerError(f"announce to {url} failed: {e!r}") from e
 
 
 async def _http_announce(
-    url: str, request: AnnounceRequest, http: httpx.AsyncClient | None
+    url: str, request: AnnounceRequest, http: httpx.AsyncClient | None, max_response: int
 ) -> AnnounceResponse:
     sep = "&" if "?" in url else "?"
     async with contextlib.AsyncExitStack() as stack:
         if http is None:
             http = await stack.enter_async_context(httpx.AsyncClient())
-        # the whole announce has one timeout, in announce
-        response = await http.get(f"{url}{sep}{request.to_http()}", timeout=None)
-    # like libtorrent, nothing but a 200 counts as an answer
-    if response.status_code != 200:
-        raise TrackerError(f"tracker answered with HTTP {response.status_code}")
-    match decode_http(response.content):
+        # the whole announce has one timeout, in announce.
+        # httpx would unpack any encoding whole, so we only take gzip, and unpack it ourselves
+        # in order to avoid getting zip bombed by trackers
+        response = await stack.enter_async_context(
+            http.stream(
+                "GET",
+                f"{url}{sep}{request.to_http()}",
+                headers={"Accept-Encoding": "gzip"},
+                timeout=None,
+            )
+        )
+        # like libtorrent, nothing but a 200 counts as an answer
+        if response.status_code != 200:
+            raise TrackerError(f"tracker answered with HTTP {response.status_code}")
+        match response.headers.get("Content-Encoding", "identity").lower():
+            case "identity":
+                unzip = None
+            case "gzip" | "x-gzip":
+                unzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            case encoding:
+                raise TrackerError(f"tracker answered in an encoding we didn't ask for: {encoding}")
+
+        # httpcore iterates in 64KiB chunks
+        body = bytearray()
+        async for chunk in response.aiter_raw():
+            if unzip is not None:
+                chunk = unzip.decompress(chunk, max_response + 1 - len(body))
+            body += chunk
+            if len(body) > max_response:
+                raise TrackerError(f"tracker's answer is over {max_response} bytes")
+            # anything after the end of the gzip stream would pile up unread
+            if unzip is not None and unzip.eof:
+                break
+    match decode_http(bytes(body)):
         case TrackerFailure(reason=reason):
             raise TrackerRefused(reason)
         case AnnounceResponse() as announced:
