@@ -370,7 +370,7 @@ async def test_should_connect(torrent, make_swarm: MakeSwarm, connect: Connect, 
 
 
 @pytest.mark.limits
-async def test_incoming_needs_a_place_now(torrent, make_swarm: MakeSwarm):
+async def test_incoming_needs_a_place_now(torrent, make_swarm: MakeSwarm, make_pipe: MakePipe):
     """
     While the client's connection limit is full, a peer that connected to us isn't taken,
     rather than holding its connection while it waits for a place. One we'd connect to
@@ -380,10 +380,13 @@ async def test_incoming_needs_a_place_now(torrent, make_swarm: MakeSwarm):
     swarm = make_swarm(torrent, Shared(config, OUR_ID))
     swarm.picker.want([0])
     addr = Addr.parse("10.0.0.1", 1)
+    connection, _ = make_pipe()
+    handshake = Handshake(swarm.info_hashes[0], b"B" * 20)
     async with running(swarm):
         async with swarm.shared.connections:
             assert not swarm._should_connect(addr, incoming=True)
             assert swarm._should_connect(addr, incoming=False)
+            assert not swarm.accept_connection(connection, addr, handshake)
         assert swarm._should_connect(addr, incoming=True)
 
 

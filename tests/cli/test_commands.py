@@ -38,7 +38,7 @@ def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
 def test_fetch_fails_when_the_torrent_does(torrent_file, seeders, tmp_path, monkeypatch):
     """A torrent that stops because something went wrong fails the command, saying what"""
 
-    def full(*args: object) -> None:
+    async def full(*args: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(PieceStore, "write", full)

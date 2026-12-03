@@ -1,9 +1,11 @@
 import asyncio
 import errno
 import gc
+import itertools
 import json
 import socket
 import struct
+import sys
 import warnings
 from collections import Counter, defaultdict
 from ipaddress import ip_network
@@ -14,7 +16,7 @@ import pytest
 from anyio.abc import SocketAttribute, SocketStream
 from anyio.streams.buffered import BufferedByteStream
 
-from btmc import Client, Config, TorrentState
+from btmc import Client, Config, TorrentState, system
 from btmc.config import ClientConfig, Connections, PathConfig, PeerConfig, TorrentConfig
 from btmc.exceptions import ClientError, TorrentErrored, TorrentStopped
 from btmc.protocol.messages import Handshake
@@ -97,7 +99,12 @@ async def test_hybrid_single_version_peer(client, torrent, tracker, fake_seeder,
     assert fake.refused == 0
 
 
-@pytest.mark.parametrize("config", [{"peers": PeerConfig(pipeline_depth=1)}], indirect=True)
+@pytest.mark.parametrize(
+    "config",
+    # every peer here is on 127.0.0.1
+    [{"peers": PeerConfig(pipeline_depth=1, connections=Connections(ip=None))}],
+    indirect=True,
+)
 @pytest.mark.parametrize("version", ["hybrid"], indirect=True)
 async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
     """
@@ -309,7 +316,7 @@ async def test_errored_torrent(client, torrents, seeders):
     """
     broken, fine = (client.add(t) for t in list(torrents.values())[:2])
 
-    def full(*args: object) -> None:
+    async def full(*args: object) -> None:
         raise OSError(errno.ENOSPC, "No space left on device")
 
     broken.store.write = full  # type: ignore[method-assign]
@@ -383,6 +390,46 @@ async def test_state_file(torrent, tmp_path):
         assert t.shared.is_banned(Addr.parse("10.0.0.1", 1))
         t.shared.ban(Addr.parse("10.0.0.2", 2), BanReason.BAD_DATA)
     assert json.loads(path.read_text()) == {"banned": [["10.0.0.1", 1], ["10.0.0.2", 2]]}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
+@pytest.mark.limits
+async def test_room_for_open_files(tmp_path, monkeypatch):
+    """
+    Starting, the client makes room for its connections, the incoming connections waiting
+    for their handshake, and torrents' open files, on top of what's open already
+    """
+    import resource
+
+    config = Config(
+        paths=PathConfig(download_dir=tmp_path),
+        peers=PeerConfig(connections=Connections(client=10), max_handshaking=2),
+        torrents=TorrentConfig(max_open_files=3),
+    )
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
+    set_to: list[tuple[int, int]] = []
+    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: set_to.append(limits))
+    open_now = system.open_files()
+    async with Client(config=config):
+        pass
+    assert set_to == [(open_now + 10 + 2 + 3, 100_000)]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
+@pytest.mark.limits
+async def test_no_room_for_open_files(tmp_path, monkeypatch):
+    """A client the system won't allow enough open files for doesn't start, saying why"""
+    import resource
+
+    def refuse(*args: object) -> None:
+        raise ValueError("not allowed to raise maximum limit")
+
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
+    monkeypatch.setattr(resource, "setrlimit", refuse)
+    client = Client(config=Config(paths=PathConfig(download_dir=tmp_path)))
+    with pytest.raises(ClientError, match="max_open_files"):
+        await client.start()
+    assert not client.running
 
 
 async def test_start_and_stop(torrent, tmp_path):

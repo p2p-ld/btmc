@@ -78,11 +78,11 @@ def test_ip_blocklist(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("files", "configured", "connections"),
+    ("hard", "configured", "connections"),
     [
-        (256, 200, 200),
-        (200, 200, 180),
-        (256, None, 236),
+        (1024, 200, 200),
+        (200, 200, 140),
+        (1024, None, 964),
         ("unlimited", None, None),
     ],
     ids=["fits", "too many", "no limit with a file limit", "unlimited"],
@@ -92,20 +92,24 @@ def test_ip_blocklist(tmp_path: Path):
 def test_connections_fit_in_open_files(
     monkeypatch: pytest.MonkeyPatch,
     recwarn: pytest.WarningsRecorder,
-    files: int | str,
+    hard: int | str,
     configured: int | None,
     connections: int | None,
 ):
     """
-    Connections, with the incoming ones waiting for their handshake, are capped
-    to the files the process can have open, warning that the setting is too high
+    Connections are capped so they fit in the hard limit on open files, which the client can
+    raise the process's soft limit to, with the incoming connections waiting for their
+    handshake (20 by default) and torrents' open files (40 by default), warning that
+    the setting is too high. The soft limit doesn't count.
     """
     import resource
 
-    limit = resource.RLIM_INFINITY if files == "unlimited" else files
-    monkeypatch.setattr(resource, "getrlimit", lambda _: (limit, resource.RLIM_INFINITY))
-    config = PeerConfig(connections=Connections(client=configured))
-    assert config.connections.client == connections
+    limit = resource.RLIM_INFINITY if hard == "unlimited" else hard
+    monkeypatch.setattr(resource, "getrlimit", lambda _: (100, limit))
+    config = Config(peers=PeerConfig(connections=Connections(client=configured)))
+    assert config.peers.connections.client == connections
+    assert config.peers.max_handshaking == 20
+    assert config.torrents.max_open_files == 40
     assert len(recwarn) == (connections != configured)
 
 
