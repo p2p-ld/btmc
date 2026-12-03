@@ -9,6 +9,8 @@ from torrent_models import LoadLimits
 from btmc import Config
 from btmc.config import DEFAULT_IP_BLOCKLIST, ClientConfig, Connections, PeerConfig
 
+from .fixtures import FakeLimits
+
 
 def test_from_toml(tmp_path: Path):
     """
@@ -83,16 +85,16 @@ def test_ip_blocklist(tmp_path: Path):
         (1024, 200, 200),
         (200, 200, 140),
         (1024, None, 964),
-        ("unlimited", None, None),
+        (None, None, None),
     ],
     ids=["fits", "too many", "no limit with a file limit", "unlimited"],
 )
 @pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to read on Windows")
 @pytest.mark.limits
 def test_connections_fit_in_open_files(
-    monkeypatch: pytest.MonkeyPatch,
+    rlimits: FakeLimits,
     recwarn: pytest.WarningsRecorder,
-    hard: int | str,
+    hard: int | None,
     configured: int | None,
     connections: int | None,
 ):
@@ -102,10 +104,7 @@ def test_connections_fit_in_open_files(
     handshake (20 by default) and torrents' open files (40 by default), warning that
     the setting is too high. The soft limit doesn't count.
     """
-    import resource
-
-    limit = resource.RLIM_INFINITY if hard == "unlimited" else hard
-    monkeypatch.setattr(resource, "getrlimit", lambda _: (100, limit))
+    rlimits(100, hard)
     config = Config(peers=PeerConfig(connections=Connections(client=configured)))
     assert config.peers.connections.client == connections
     assert config.peers.max_handshaking == 20

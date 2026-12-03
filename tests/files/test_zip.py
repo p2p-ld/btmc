@@ -73,7 +73,7 @@ class _HeldClient:
         return self.data[start:end]
 
 
-async def test_zip_members_read_independently(torrent, test_data):
+async def test_zip_members_read_independently(torrent_model, test_data):
     """Reading one member doesn't wait while another member's read waits for its pieces"""
     path = test_data / "testdata" / "archive.zip"
     with zipfile.ZipFile(path) as source:
@@ -81,7 +81,7 @@ async def test_zip_members_read_independently(torrent, test_data):
         expected = source.read("dir/small.txt")
     held = (stored.header_offset + 100, stored.header_offset + 200)
     client = _HeldClient(path.read_bytes(), held)
-    t = SimpleNamespace(layout=torrent.layout)
+    t = SimpleNamespace(layout=torrent_model.layout)
     tzip = TorrentZip(client, t, "archive.zip")  # type: ignore[arg-type]
 
     waiting = await tzip.open_member("stored.bin")

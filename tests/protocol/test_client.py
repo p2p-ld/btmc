@@ -30,6 +30,10 @@ from ..fixtures import Stuck
 
 pytestmark = pytest.mark.libtorrent
 
+LISTEN = ClientConfig(listen_host="127.0.0.1", port=0)
+
+hybrid = pytest.mark.parametrize("version", ["hybrid"], indirect=True)
+
 
 def senders_by_piece(block: Mock) -> dict[int, set[Addr]]:
     """Who sent the blocks of each piece, from a swarm's :attr:`.Event.BLOCK` callback"""
@@ -39,12 +43,12 @@ def senders_by_piece(block: Mock) -> dict[int, set[Addr]]:
     return senders
 
 
-async def test_http_iterative(client, torrent, seeders, tracker):
+async def test_http_iterative(client, torrent_model, seeders, tracker):
     """
     Fetching in rounds reuses the same connections,
     and spreads the work over both seeders
     """
-    t = client.add(torrent, trackers=[[tracker.urls.http]])
+    t = client.add(torrent_model, trackers=[[tracker.urls.http]])
     connected, block = Mock(), Mock()
     t.swarm.add_callback(Event.CONNECTED, connected)
     t.swarm.add_callback(Event.BLOCK, block)
@@ -56,23 +60,23 @@ async def test_http_iterative(client, torrent, seeders, tracker):
         received[addr] += len(data)
     assert set(received) == {s.addr for s in seeders}
     assert all(received.values())
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
 
 
-async def test_udp(client, torrent, seeders, tracker):
-    t = client.add(torrent, trackers=[[tracker.urls.udp]])
+async def test_udp(client, torrent_model, seeders, tracker):
+    t = client.add(torrent_model, trackers=[[tracker.urls.udp]])
     await client.fetch(t)
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
 
 
-async def test_resume(client, config, seeded, torrent):
+async def test_resume(client, config, seeded, torrent_model):
     """
     A second client using the same directories already has everything,
     from the resume file, without checking the data
     """
     await client.fetch(seeded)
     async with Client(config=config) as second:
-        t = second.add(torrent, trackers=[])
+        t = second.add(torrent_model, trackers=[])
         checking = Mock()
         t.add_callback(TorrentState.CHECKING, checking)
         await second.fetch(t)
@@ -80,23 +84,23 @@ async def test_resume(client, config, seeded, torrent):
     checking.assert_not_called()
 
 
-@pytest.mark.parametrize("version", ["hybrid"], indirect=True)
+@hybrid
 @pytest.mark.parametrize("swarm", ["v1", "v2"])
-async def test_hybrid_single_version_peer(client, torrent, tracker, fake_seeder, swarm):
+async def test_hybrid_single_version_peer(client, torrent_model, tracker, fake_seeder, swarm):
     """
     We can fetch a hybrid torrent from a peer that only knows one of its info hashes,
     and is only in that swarm, like a v1-only or v2-only client would be
     """
-    v2_hash, v1_hash = info_hashes(torrent)
+    v2_hash, v1_hash = info_hashes(torrent_model)
     info_hash = {"v1": v1_hash, "v2": v2_hash}[swarm]
-    fake = await fake_seeder(torrent, accept={info_hash})
+    fake = await fake_seeder(torrent_model, accept={info_hash})
     tracker.only = {v1_hash: set(), v2_hash: set()}
     tracker.only[info_hash] = {fake.port}
     tracker.announce(info_hash, fake.peer_id, "127.0.0.1", fake.port, "started")
 
-    t = client.add(torrent, trackers=[[tracker.urls.http]])
+    t = client.add(torrent_model, trackers=[[tracker.urls.http]])
     await client.fetch(t)
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
     assert fake.refused == 0
 
 
@@ -106,23 +110,23 @@ async def test_hybrid_single_version_peer(client, torrent, tracker, fake_seeder,
     [{"peers": PeerConfig(pipeline_depth=1, connections=Connections(ip=None))}],
     indirect=True,
 )
-@pytest.mark.parametrize("version", ["hybrid"], indirect=True)
-async def test_hybrid_mixed(client, torrent, seeders, tracker, fake_seeder):
+@hybrid
+async def test_hybrid_mixed(client, torrent_model, seeders, tracker, fake_seeder):
     """
     libtorrent seeders in both of a hybrid's swarms, and a v1-only peer in the v1 swarm:
     peers in both swarms get the v2 info hash, and the v1-only peer gets the v1 one.
     Asking each peer for one block at a time, pieces are made of blocks from both swarms.
     """
-    v2_hash, v1_hash = info_hashes(torrent)
-    fake = await fake_seeder(torrent, accept={v1_hash})
+    v2_hash, v1_hash = info_hashes(torrent_model)
+    fake = await fake_seeder(torrent_model, accept={v1_hash})
     tracker.announce(v1_hash, fake.peer_id, "127.0.0.1", fake.port, "started")
 
-    t = client.add(torrent, trackers=[[tracker.urls.http]])
+    t = client.add(torrent_model, trackers=[[tracker.urls.http]])
     block = Mock()
     t.swarm.add_callback(Event.BLOCK, block)
     await client.fetch(t)
     used = {addr: peer.info_hash for addr, peer in t.swarm.peers.items()}
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
     assert fake.refused == 0
     assert used == {seeders[0].addr: v2_hash, seeders[1].addr: v2_hash, fake.addr: v1_hash}
     lt_addrs = {s.addr for s in seeders}
@@ -141,13 +145,13 @@ async def test_piece_from_two_peers(client, seeded, seeders):
 
 
 @pytest.mark.bans
-async def test_corrupt_peer(client, torrent, seeders, fake_seeder):
+async def test_corrupt_peer(client, torrent_model, seeders, fake_seeder):
     """A peer sending bad data gets banned, and the peer sending good data doesn't"""
-    fake = await fake_seeder(torrent, accept=set(info_hashes(torrent)), corrupt=True)
+    fake = await fake_seeder(torrent_model, accept=set(info_hashes(torrent_model)), corrupt=True)
     good = seeders[0].addr
-    t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
+    t = client.add(torrent_model, trackers=[], known_peers=[fake.addr, good])
     await client.fetch(t)
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
     assert t.hash_failures
     assert t.shared.is_banned(fake.addr)
     assert not t.shared.is_banned(good)
@@ -155,14 +159,14 @@ async def test_corrupt_peer(client, torrent, seeders, fake_seeder):
 
 @pytest.mark.parametrize("config", [{"peers": PeerConfig(pipeline_depth=1)}], indirect=True)
 @pytest.mark.bans
-async def test_corrupt_peer_in_shared_pieces(client, torrent, seeders, fake_seeder):
+async def test_corrupt_peer_in_shared_pieces(client, torrent_model, seeders, fake_seeder):
     """
     When pieces mix blocks from a peer sending bad data and a peer sending good data,
     they're fetched again until they pass, and only the bad peer is banned
     """
-    fake = await fake_seeder(torrent, accept=set(info_hashes(torrent)), corrupt=True)
+    fake = await fake_seeder(torrent_model, accept=set(info_hashes(torrent_model)), corrupt=True)
     good = seeders[0].addr
-    t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
+    t = client.add(torrent_model, trackers=[], known_peers=[fake.addr, good])
     block = Mock()
     t.swarm.add_callback(Event.BLOCK, block)
     # a few pieces, so that some are shared, as in test_piece_from_two_peers
@@ -172,45 +176,38 @@ async def test_corrupt_peer_in_shared_pieces(client, torrent, seeders, fake_seed
     assert not t.shared.is_banned(good)
 
 
-async def test_peer_drops_partway(client, torrent, seeders, fake_seeder):
+async def test_peer_drops_partway(client, torrent_model, seeders, fake_seeder):
     """
     A peer that closes the connection with requests unanswered isn't banned,
     and what it was asked for is fetched from another peer
     """
-    fake = await fake_seeder(torrent, accept=set(info_hashes(torrent)), drop_after=1)
+    fake = await fake_seeder(torrent_model, accept=set(info_hashes(torrent_model)), drop_after=1)
     good = seeders[0].addr
-    t = client.add(torrent, trackers=[], known_peers=[fake.addr, good])
+    t = client.add(torrent_model, trackers=[], known_peers=[fake.addr, good])
     block = Mock()
     t.swarm.add_callback(Event.BLOCK, block)
     await client.fetch(t)
-    assert torrent.check(t.store.root)
+    assert torrent_model.check(t.store.root)
     assert any(addr == fake.addr for (_, _, addr), _ in block.call_args_list)
     assert not t.shared.is_banned(fake.addr)
 
 
-@pytest.mark.parametrize(
-    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
-)
-async def test_incoming(client, torrent, version, one_torrent, seeders):
+@pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)
+async def test_incoming(client, torrent_model, version, one_torrent, seeders):
     """With no trackers or known peers, we get the data from a peer that connects to us"""
     connected = Mock()
     one_torrent.swarm.add_callback(Event.CONNECTED, connected)
-    task = asyncio.create_task(client.fetch(one_torrent))
+    one_torrent.want()
     seeders[0].handles[version].connect_peer(("127.0.0.1", client.port))
-    await task
+    await client.fetch(one_torrent)
     connected.assert_called_once()
-    assert torrent.check(one_torrent.store.root)
+    assert torrent_model.check(one_torrent.store.root)
 
 
-@pytest.mark.parametrize(
-    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
-)
-async def test_stopping_closes_connections_waiting_for_a_handshake(config):
+@pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)
+async def test_stopping_closes_connections_waiting_for_a_handshake(client):
     """A connection that hasn't sent its handshake when the client stops is closed"""
-    async with (
-        Client(config=config) as client,
-        await anyio.connect_tcp("127.0.0.1", client.port) as remote,
-    ):
+    async with await anyio.connect_tcp("127.0.0.1", client.port) as remote:
         # the client takes the connection, and waits for the handshake
         await anyio.wait_all_tasks_blocked()
         await client.stop()
@@ -230,12 +227,9 @@ async def test_stopping_closes_connections_waiting_for_a_handshake(config):
     indirect=True,
 )
 @pytest.mark.network_policy
-async def test_incoming_from_blocked_address(config):
+async def test_incoming_from_blocked_address(client):
     """A connection from a blocked address is closed without waiting for its handshake"""
-    async with (
-        Client(config=config) as client,
-        await anyio.connect_tcp("127.0.0.1", client.port) as remote,
-    ):
+    async with await anyio.connect_tcp("127.0.0.1", client.port) as remote:
         with anyio.fail_after(1), pytest.raises(anyio.EndOfStream):
             await remote.receive()
 
@@ -252,16 +246,16 @@ async def test_fetch_timeout(client, one_torrent):
     assert one_torrent.picker.is_wanted(0)
 
 
-@pytest.mark.parametrize("version", ["hybrid"], indirect=True)
-async def test_add_returns_same_torrent(client, torrent, tmp_path):
+@hybrid
+async def test_add_returns_same_torrent(client, torrent_model, tmp_path):
     """Adding a torrent twice gives the same one, which we can get by any info hash"""
-    t = client.add(torrent, trackers=[])
-    assert client.add(torrent) is t
-    assert client.get(torrent.v1_infohash) is t
-    assert client.get(torrent.v2_infohash) is t
-    assert client.get(info_hashes(torrent)[0]) is t
+    t = client.add(torrent_model, trackers=[])
+    assert client.add(torrent_model) is t
+    assert client.get(torrent_model.v1_infohash) is t
+    assert client.get(torrent_model.v2_infohash) is t
+    assert client.get(info_hashes(torrent_model)[0]) is t
     assert client.torrents == [t]
-    assert t.store.root == (tmp_path / torrent.v2_infohash).resolve()
+    assert t.store.root == (tmp_path / torrent_model.v2_infohash).resolve()
 
 
 async def test_remove(client, one_torrent):
@@ -276,14 +270,14 @@ async def test_remove(client, one_torrent):
 
 @pytest.mark.parametrize("stuck", list(Stuck))
 @pytest.mark.parametrize("how", ["remove", "stop client"])
-async def test_stopping_closes_stuck_connections(client, torrent, fake_seeder, stuck, how):
+async def test_stopping_closes_stuck_connections(client, torrent_model, fake_seeder, stuck, how):
     """
     Removing a torrent, or stopping the client, closes the torrent's connections at once,
     as the peer sees it, even ones waiting on a peer that's gone quiet,
     long before they'd time out. The client can be stopped from any task, in a time limit.
     """
-    fake = await fake_seeder(torrent, accept=set(info_hashes(torrent)), stuck=stuck)
-    t = client.add(torrent, trackers=[], known_peers=[fake.addr])
+    fake = await fake_seeder(torrent_model, accept=set(info_hashes(torrent_model)), stuck=stuck)
+    t = client.add(torrent_model, trackers=[], known_peers=[fake.addr])
     fetching = asyncio.create_task(client.fetch(t))
     async with fake.counted:
         await fake.counted.wait_for(
@@ -301,32 +295,31 @@ async def test_stopping_closes_stuck_connections(client, torrent, fake_seeder, s
         await fetching
 
 
-async def test_many_torrents(client, torrents, seeders):
+async def test_many_torrents(client, torrent_models, seeders):
     """One client fetches several torrents at once, with one peer id"""
-    added = [client.add(torrent) for torrent in torrents.values()]
+    added = [client.add(torrent_model) for torrent_model in torrent_models.values()]
     await asyncio.gather(*(client.fetch(t) for t in added))
     for t in added:
         assert t.shared.peer_id == client.peer_id
         assert t.torrent.check(t.store.root)
 
 
-async def test_errored_torrent(client, torrents, seeders):
+async def test_errored_torrent(client, torrent_models, seeders):
     """
     A torrent that errors doesn't stop the client,
     and is removed so that it can be re-added
     """
-    broken, fine = (client.add(t) for t in list(torrents.values())[:2])
-
-    async def full(*args: object) -> None:
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    broken.store.write = full  # type: ignore[method-assign]
+    broken, fine = (client.add(t) for t in list(torrent_models.values())[:2])
+    # a file where the torrent's directory goes, so its files can't be written
+    blocking = broken.store.root / broken.torrent.info.name
+    blocking.touch()
     with pytest.raises(TorrentErrored):
         await client.fetch(broken, [0])
     await client.fetch(fine)
     assert client.running
     assert broken.state is TorrentState.ERRORED
     assert client.get(broken.name) is None
+    blocking.unlink()
     again = client.add(broken.torrent)
     assert again is not broken
     await client.fetch(again)
@@ -342,19 +335,19 @@ async def test_shared_fetches(client, seeded):
     assert all(i in seeded.picker.have for i in range(150))
 
 
-async def test_added_and_removed(client, torrent):
+async def test_added_and_removed(client, torrent_model):
     """The client says when a torrent is added and removed, once each"""
     added: list[TorrentHandle] = []
     removed: list[TorrentHandle] = []
     client.add_callback(Event.ADDED, added.append)
     client.add_callback(Event.REMOVED, removed.append)
-    t = client.add(torrent, trackers=[])
-    client.add(torrent)
+    t = client.add(torrent_model, trackers=[])
+    client.add(torrent_model)
     assert added == [t]
     assert removed == []
     await client.remove(t.name)
     # the torrent finishing running afterwards doesn't count again
-    await asyncio.sleep(0.1)
+    await anyio.wait_all_tasks_blocked()
     assert removed == [t]
 
 
@@ -369,9 +362,9 @@ async def test_want_and_have(client, seeded):
     assert 5 not in client.have(seeded)
 
 
-async def test_remove_tells_trackers(client, torrent, seeders, tracker):
+async def test_remove_tells_trackers(client, torrent_model, seeders, tracker):
     """Removing a torrent closes its connections and tells its trackers it stopped"""
-    t = client.add(torrent, trackers=[[tracker.urls.http]])
+    t = client.add(torrent_model, trackers=[[tracker.urls.http]])
     await client.fetch(t, [0])
     assert t.swarm.peers
     assert tracker.swarms_of(client.peer_id) == set(t.info_hashes)
@@ -381,95 +374,81 @@ async def test_remove_tells_trackers(client, torrent, seeders, tracker):
 
 
 @pytest.mark.bans
-async def test_state_file(torrent, tmp_path):
+async def test_state_file(torrent_model, tmp_path):
     """The client loads banned peers when it starts, and saves them when it closes"""
     path = tmp_path / "state.json"
     path.write_text(json.dumps({"banned": [["10.0.0.1", 1]]}))
     config = Config(paths=PathConfig(download_dir=tmp_path, state_file=path))
     async with Client(config=config) as client:
-        t = client.add(torrent, trackers=[])
+        t = client.add(torrent_model, trackers=[])
         assert t.shared.is_banned(Addr.parse("10.0.0.1", 1))
         t.shared.ban(Addr.parse("10.0.0.2", 2), BanReason.BAD_DATA)
     assert json.loads(path.read_text()) == {"banned": [["10.0.0.1", 1], ["10.0.0.2", 2]]}
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        {
+            "peers": PeerConfig(connections=Connections(client=10), max_handshaking=2),
+            "torrents": TorrentConfig(max_open_files=3),
+        }
+    ],
+    indirect=True,
+)
 @pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
 @pytest.mark.limits
-async def test_room_for_open_files(tmp_path, monkeypatch):
+async def test_room_for_open_files(new_client, rlimits):
     """
     Starting, the client makes room for its connections, the incoming connections waiting
     for their handshake, and torrents' open files, on top of what's open already
     """
-    import resource
-
-    config = Config(
-        paths=PathConfig(download_dir=tmp_path),
-        peers=PeerConfig(connections=Connections(client=10), max_handshaking=2),
-        torrents=TorrentConfig(max_open_files=3),
-    )
-    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
-    set_to: list[tuple[int, int]] = []
-    monkeypatch.setattr(resource, "setrlimit", lambda _, limits: set_to.append(limits))
+    set_to = rlimits(1, 100_000)
     open_now = system.open_files()
-    async with Client(config=config):
-        pass
+    await new_client.start()
     assert set_to == [(open_now + 10 + 2 + 3, 100_000)]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="no open file limit to raise on Windows")
 @pytest.mark.limits
-async def test_no_room_for_open_files(tmp_path, monkeypatch):
+async def test_no_room_for_open_files(new_client, rlimits):
     """A client the system won't allow enough open files for doesn't start, saying why"""
-    import resource
-
-    def refuse(*args: object) -> None:
-        raise ValueError("not allowed to raise maximum limit")
-
-    monkeypatch.setattr(resource, "getrlimit", lambda _: (1, 100_000))
-    monkeypatch.setattr(resource, "setrlimit", refuse)
-    client = Client(config=Config(paths=PathConfig(download_dir=tmp_path)))
+    rlimits(1, 100_000, refuse=True)
     with pytest.raises(ClientError, match="max_open_files"):
-        await client.start()
-    assert not client.running
+        await new_client.start()
+    assert not new_client.running
 
 
-async def test_start_and_stop(torrent, tmp_path):
+async def test_start_and_stop(new_client, torrent_model):
     """
     A client can be started and stopped without being a contextmanager, and started again
     once it's stopped, without the torrents it had, but not while it's running
     """
-    client = Client(config=Config(paths=PathConfig(download_dir=tmp_path)))
-    assert client.state is ClientState.STOPPED
-    await client.start()
-    assert client.state is ClientState.RUNNING
-    try:
-        t = client.add(torrent, trackers=[])
-        with pytest.raises(RuntimeError):
-            await client.start()
-    finally:
-        await client.stop()
-    assert client.state is ClientState.STOPPED
-    await client.stop()
-    assert client.torrents == []
-    assert client._shared is not None and client._shared.http.is_closed
+    assert new_client.state is ClientState.STOPPED
+    await new_client.start()
+    assert new_client.state is ClientState.RUNNING
+    t = new_client.add(torrent_model, trackers=[])
+    with pytest.raises(RuntimeError):
+        await new_client.start()
+    await new_client.stop()
+    assert new_client.state is ClientState.STOPPED
+    await new_client.stop()
+    assert new_client.torrents == []
+    assert new_client._shared is not None and new_client._shared.http.is_closed
     assert not t.swarm.peers
     with pytest.raises(RuntimeError):
-        client.add(torrent, trackers=[])
+        new_client.add(torrent_model, trackers=[])
 
-    await client.start()
-    try:
-        again = client.add(torrent, trackers=[])
-        assert again is not t
-        assert client.torrents == [again]
-    finally:
-        await client.stop()
-    assert client.state is ClientState.STOPPED
-    assert client._shared.http.is_closed
+    await new_client.start()
+    again = new_client.add(torrent_model, trackers=[])
+    assert again is not t
+    assert new_client.torrents == [again]
+    await new_client.stop()
+    assert new_client.state is ClientState.STOPPED
+    assert new_client._shared.http.is_closed
 
 
-@pytest.mark.parametrize(
-    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
-)
+@pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)
 async def test_reset_connection(client, one_torrent):
     """A connection reset as soon as it's made doesn't stop the client taking others"""
     one_torrent.want([0])
@@ -516,14 +495,7 @@ async def test_reset_before_its_address_is_read(client):
 
 
 @pytest.mark.parametrize(
-    "config",
-    [
-        {
-            "client": ClientConfig(listen_host="127.0.0.1", port=0),
-            "peers": PeerConfig(max_handshaking=2),
-        }
-    ],
-    indirect=True,
+    "config", [{"client": LISTEN, "peers": PeerConfig(max_handshaking=2)}], indirect=True
 )
 @pytest.mark.limits
 async def test_connections_waiting_for_a_handshake(client, one_torrent):
@@ -531,11 +503,10 @@ async def test_connections_waiting_for_a_handshake(client, one_torrent):
     Only so many connections that haven't sent a handshake are accepted at once,
     apart from the limit on peers' connections. More wait to be accepted until one is done.
     """
-    # FIXME: hack to wait on torrent running pending better fixtures.
     one_torrent.want([0])
-    await one_torrent.wait_state(TorrentState.RUNNING)
     shared = client._shared
     silent = [await anyio.connect_tcp("127.0.0.1", client.port) for _ in range(3)]
+    # real sockets, so we wait for the client to have taken them
     with anyio.fail_after(1):
         while shared.handshaking.statistics().tasks_waiting < 1:
             await anyio.sleep(0.01)
@@ -550,9 +521,7 @@ async def test_connections_waiting_for_a_handshake(client, one_torrent):
 
 
 @pytest.mark.parametrize(
-    "config",
-    [{"client": ClientConfig(accept_backoff=0.1, max_accept_backoff=0.3)}],
-    indirect=True,
+    "config", [{"client": ClientConfig(accept_backoff=0.1, max_accept_backoff=0.3)}], indirect=True
 )
 async def test_accept_backoff(client):
     """
@@ -594,28 +563,14 @@ async def test_accept_backoff(client):
     accepted.aclose.assert_awaited()
 
 
-@pytest.mark.parametrize(
-    "config", [{"client": ClientConfig(listen_host="127.0.0.1", port=0)}], indirect=True
-)
+@pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)
 async def test_failing_incoming_connection(client, one_torrent, monkeypatch, caplog):
     """
     Something unexpected going wrong with one incoming connection is logged,
     and closes only that connection: the client takes the next one
     """
-    # a torrent turns connections away until it's running
     one_torrent.want([0])
-    await one_torrent.wait_state(TorrentState.RUNNING)
-    get = client.get
-    calls = 0
-
-    def fails_once(info_hash: bytes) -> TorrentHandle | None:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise RuntimeError("a bug")
-        return get(info_hash)
-
-    monkeypatch.setattr(client, "get", fails_once)
+    monkeypatch.setattr(client, "get", Mock(side_effect=[RuntimeError("a bug"), one_torrent]))
     handshake = Handshake(one_torrent.info_hashes[0], b"B" * 20).encode()
     async with BufferedByteStream(await anyio.connect_tcp("127.0.0.1", client.port)) as failing:
         await failing.send(handshake)
@@ -633,10 +588,7 @@ async def test_failed_start_closes(tmp_path):
     path = tmp_path / "state.json"
     # so the state file can't be opened
     path.mkdir()
-    config = Config(
-        client=ClientConfig(listen_host="127.0.0.1", port=0),
-        paths=PathConfig(download_dir=tmp_path, state_file=path),
-    )
+    config = Config(client=LISTEN, paths=PathConfig(download_dir=tmp_path, state_file=path))
     client = Client(config=config)
     with pytest.raises(IsADirectoryError):
         await client.start()
@@ -650,13 +602,16 @@ async def test_failed_start_closes(tmp_path):
     "config", [{"peers": PeerConfig(connections=Connections(client=1))}], indirect=True
 )
 @pytest.mark.limits
-async def test_connection_limit(client, torrents, seeders):
+async def test_connection_limit(client, torrent_models, seeders):
     """
     With one connection for the whole client, the torrents take turns with it:
     the one that wants pieces takes it from the ones that are done
     """
     peers = [s.addr for s in seeders]
-    added = [client.add(torrent, trackers=[], known_peers=peers) for torrent in torrents.values()]
+    added = [
+        client.add(torrent_model, trackers=[], known_peers=peers)
+        for torrent_model in torrent_models.values()
+    ]
     connected = [Mock() for _ in added]
     for t, callback in zip(added, connected):
         t.swarm.add_callback(Event.CONNECTED, callback)

@@ -16,7 +16,7 @@ PIECE = 40000
 """The data in each piece before its padding: three blocks, two of 16384 bytes and one of 7232"""
 
 
-def torrent(files: list[FileItem]) -> Torrent:
+def padded_torrent_model(files: list[FileItem]) -> Torrent:
     """A torrent of the files, each padded out to the end of its last piece"""
     files = add_padfiles(files, PIECE_LENGTH)
     n_pieces = sum(f.length for f in files) // PIECE_LENGTH
@@ -24,7 +24,7 @@ def torrent(files: list[FileItem]) -> Torrent:
     return Torrent.model_validate({"info": {**info, "files": files}})
 
 
-TEN_PIECES = torrent([FileItem(path=[str(i)], length=PIECE) for i in range(10)])
+TEN_PIECES = padded_torrent_model([FileItem(path=[str(i)], length=PIECE) for i in range(10)])
 
 
 @pytest.fixture
@@ -39,7 +39,9 @@ def test_padding_isnt_asked_for():
     and a piece that's all padding goes straight to its check
     """
     a, b = FileItem(path=["a"], length=PIECE), FileItem(path=["b"], length=PIECE)
-    picker = PiecePicker(torrent([a, FileItem.padfile(PIECE_LENGTH), b]).layout, Config())
+    picker = PiecePicker(
+        padded_torrent_model([a, FileItem.padfile(PIECE_LENGTH), b]).layout, Config()
+    )
     checking = []
     picker.add_callback(Event.PIECES_ARRIVED, checking.extend)
     picker.want([1, 2])

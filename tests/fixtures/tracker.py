@@ -12,9 +12,14 @@ import pytest
 
 from btmc.types import Addr
 
-from .net import free_port
+__all__ = ["MiniTracker", "TrackerUrls", "free_port", "reset_tracker", "tracker", "tracker_urls"]
 
-__all__ = ["MiniTracker", "TrackerUrls", "reset_tracker", "tracker", "tracker_urls"]
+
+def free_port(kind: socket.SocketKind = socket.SOCK_STREAM) -> int:
+    """A port on localhost that's free for TCP, or for UDP with ``SOCK_DGRAM``"""
+    with socket.socket(type=kind) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def compact(addrs: list[Addr]) -> bytes:

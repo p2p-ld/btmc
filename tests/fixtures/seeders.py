@@ -19,8 +19,7 @@ from btmc.protocol.messages import (
 from btmc.types import Addr
 from btmc.utils import info_hashes
 
-from .net import free_port
-from .tracker import MiniTracker
+from .tracker import MiniTracker, free_port
 
 try:
     import libtorrent as lt
@@ -176,12 +175,12 @@ class FakeSeeder:
 @pytest.fixture(scope="session")
 async def seeders(
     torrent_files: dict[TorrentVersion, Path],
-    torrents: dict[TorrentVersion, Torrent],
+    torrent_models: dict[TorrentVersion, Torrent],
     test_data: Path,
     tracker: MiniTracker,
 ) -> AsyncIterator[list[LtSeeder]]:
     """
-    Two libtorrent seeders, seeding all the :func:`.torrents`, and in the tracker's swarms,
+    Two libtorrent seeders, seeding all the :func:`.torrent_files`, and in the tracker's swarms,
     which they're kept in when it's reset.
 
     Shared by the whole session, because they take a few seconds to start announcing.
@@ -193,7 +192,7 @@ async def seeders(
         for version, path in torrent_files.items():
             seeder.add(version, path, test_data)
     await asyncio.gather(*(seeder.wait_seeding() for seeder in seeders))
-    hashes = [h for t in torrents.values() for h in info_hashes(t)]
+    hashes = [h for t in torrent_models.values() for h in info_hashes(t)]
     addrs = {s.addr for s in seeders}
     while not all(addrs <= set(tracker.swarms[h].values()) for h in hashes):
         await asyncio.sleep(0.1)
@@ -209,14 +208,19 @@ async def fake_seeder(test_data: Path) -> AsyncIterator[Callable[..., Awaitable[
     started = []
 
     async def start(
-        torrent: Torrent,
+        torrent_model: Torrent,
         accept: set[bytes],
         corrupt: bool = False,
         drop_after: int | None = None,
         stuck: Stuck | None = None,
     ) -> FakeSeeder:
         seeder = FakeSeeder(
-            torrent, test_data, accept=accept, corrupt=corrupt, drop_after=drop_after, stuck=stuck
+            torrent_model,
+            test_data,
+            accept=accept,
+            corrupt=corrupt,
+            drop_after=drop_after,
+            stuck=stuck,
         )
         await seeder.start()
         started.append(seeder)
