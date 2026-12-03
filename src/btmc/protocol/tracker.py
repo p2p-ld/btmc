@@ -105,7 +105,7 @@ async def _http_announce(
                 unzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
             case encoding:
                 raise TrackerError(f"tracker answered in an encoding we didn't ask for: {encoding}")
-        
+
         # httpcore iterates in 64KiB chunks
         body = bytearray()
         async for chunk in response.aiter_raw():
