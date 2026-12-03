@@ -5,6 +5,7 @@ import contextlib
 import ipaddress
 import os
 from collections.abc import Iterable, Sequence
+from enum import StrEnum, auto
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -15,33 +16,41 @@ from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
 from btmc import system
-from btmc.callbacks import CallbackMixin
 from btmc.config import Config
 from btmc.exceptions import RESOURCE_ERRORS, ClientError, PeerError
 from btmc.logging import init_logger
+from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.peer import CONNECTION_ERRORS
 from btmc.protocol.shared import Shared
-from btmc.protocol.torrent import TorrentState
+from btmc.protocol.torrent import TorrentHandle
 from btmc.types import Addr, AnyAddr, PieceIndex
 from btmc.utils import torrent_name, wire_hash
 
 PEER_ID_PREFIX = b"-SC0001-"
 """The start of our peer id, which tells peers what client we are"""
 
-type ClientEvent = Literal["added", "removed"]
-"""
-What callbacks can be added for, see :meth:`.Client.add_callback`
 
-- ``"added"``: a torrent was added. Called with the torrent.
-- ``"removed"``: a torrent was removed, or stopped because the client is stopping.
-  Called with the torrent.
-"""
+class ClientState(StrEnum):
+    """What a client is doing"""
+
+    STOPPED = auto()
+    """Not running: not started yet, stopped, or failed to start"""
+    STARTING = auto()
+    """Opening what it needs, see :meth:`.Client.start`"""
+    RUNNING = auto()
+    """Fetching torrents"""
+    STOPPING = auto()
+    """Stopping its torrents, and closing what it opened"""
 
 
-class Client(CallbackMixin[ClientEvent, [TorrentState]]):
+type ClientEvent = Literal[Event.ADDED, Event.REMOVED]
+"""What callbacks can be added for, apart from states, see :class:`.Event`"""
+
+
+class Client(Stateful[ClientState, ClientEvent]):
     """
-    Fetches pieces of many torrents, each a :class:`.TorrentState`.
+    Fetches pieces of many torrents, each a :class:`.TorrentHandle`.
 
     The client only coordinates: it keeps track of the torrents, gives them
     what they have in common in a :class:`.Shared` (who we are, the HTTP client,
@@ -49,7 +58,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     and hands each incoming connection to its torrent.
 
     Use it with ``async with``, or call :meth:`.start` and later :meth:`.stop`,
-    from any task. A client can only be started once.
+    from any task. A stopped client can be started again, without the torrents it had.
     Add torrents with :meth:`.add`, then :meth:`.fetch` pieces or :meth:`.read` bytes of files
     from them, as many times as needed, from as many tasks as needed.
     Adding a torrent that's already there returns the same one,
@@ -63,18 +72,15 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     def __init__(self, *, config: Config | None = None):
         self.config = config or Config()
         self.peer_id = PEER_ID_PREFIX + os.urandom(20 - len(PEER_ID_PREFIX))
-        self._torrents: set[TorrentState] = set()
-        self._by_hash: dict[bytes, TorrentState] = {}
+        self._torrents: set[TorrentHandle] = set()
+        self._by_hash: dict[bytes, TorrentHandle] = {}
         """info hash, see :func:`.wire_hash` -> torrent. Hybrids are in here twice."""
         self._shared: Shared | None = None
         self._tg: TaskGroup | None = None
         self._task: asyncio.Task[None] | None = None
         """The task the client runs in, see :meth:`.start`"""
-        self._running = asyncio.Event()
-        """Set while the client runs, from when it's started until it starts stopping"""
-        self._stopping = asyncio.Event()
         self._log = init_logger("protocol.client", self.config)
-        super().__init__(ClientEvent)
+        super().__init__(ClientState.STOPPED, ClientEvent)
 
     async def __aenter__(self) -> "Client":
         await self.start()
@@ -87,11 +93,12 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         """
         Make room for the files the client can have open, open the HTTP client,
         start listening if we do, and load saved state, returning once the client is running.
-        Raises RuntimeError if it was started before, and ClientError if the system won't allow
+        Raises RuntimeError if it isn't stopped, and ClientError if the system won't allow
         as many open files as the client is configured for.
         """
-        if self._task is not None:
-            raise RuntimeError("a client can only be started once")
+        if self.state is not ClientState.STOPPED:
+            raise RuntimeError(f"a client can only be started while it's stopped, not {self.state}")
+        self._set_state(ClientState.STARTING)
         # what start opens has to be closed in the same task, so the client runs in a task
         # of its own, and start and stop can be called from any task
         # resolved by _run once the client is running, or failed with what stopped it starting
@@ -100,7 +107,9 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         try:
             await ready
         except BaseException:
-            self._stopping.set()
+            # a caller cancelled while it starts leaves it to stop once it has
+            if self.state is ClientState.STARTING:
+                self._set_state(ClientState.STOPPING)
             raise
 
     async def stop(self) -> None:
@@ -111,7 +120,8 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         """
         if self._task is None:
             return
-        self._stopping.set()
+        if self.state in (ClientState.STARTING, ClientState.RUNNING):
+            self._set_state(ClientState.STOPPING)
         # so a caller that stops waiting doesn't cancel the client partway through stopping
         await asyncio.shield(self._task)
 
@@ -144,14 +154,14 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                     for each in listener.listeners if listener is not None else []:
                         assert isinstance(each, SocketListener)
                         tg.start_soon(self._serve, each, tg)
-                    self._running.set()
-                    # done already if start's caller was cancelled
+                    # stopping already if start's caller was cancelled, or stop was called
+                    if self.state is ClientState.STARTING:
+                        self._set_state(ClientState.RUNNING)
                     if not ready.done():
                         ready.set_result(None)
-                    await self._stopping.wait()
+                    await self.wait_state(ClientState.STOPPING)
 
                     # closing...
-                    self._running.clear()
                     with anyio.CancelScope(shield=True):
                         async with anyio.create_task_group() as stopping:
                             for t in list(self._torrents):
@@ -167,12 +177,12 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                 raise
         finally:
             self._tg = None
-            self._running.clear()
+            self._set_state(ClientState.STOPPED)
 
     @property
     def running(self) -> bool:
         """Whether the client has started, and isn't stopping or stopped"""
-        return self._running.is_set()
+        return self.state is ClientState.RUNNING
 
     async def _save_state(self, path: Path) -> None:
         assert self._shared is not None
@@ -189,7 +199,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
     # ---- torrents ----
 
     @property
-    def torrents(self) -> list[TorrentState]:
+    def torrents(self) -> list[TorrentHandle]:
         return list(self._torrents)
 
     def add(
@@ -199,7 +209,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         *,
         trackers: list[list[str]] | None = None,
         known_peers: Sequence[AnyAddr] = (),
-    ) -> TorrentState:
+    ) -> TorrentHandle:
         """
         Add a torrent and start fetching from it, or get it if it's already been added.
 
@@ -218,15 +228,15 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             return existing
         if root is None:
             root = self.config.paths.download_dir / torrent_name(torrent)
-        t = TorrentState(torrent, root, self._shared, trackers=trackers, known_peers=known_peers)
+        t = TorrentHandle(torrent, root, self._shared, trackers=trackers, known_peers=known_peers)
         self._torrents.add(t)
         for info_hash in t.info_hashes:
             self._by_hash[info_hash] = t
         self._tg.start_soon(self._run_torrent, t)
-        self._call("added", t)
+        self._call(Event.ADDED, t)
         return t
 
-    def get(self, info_hash: str | bytes) -> TorrentState | None:
+    def get(self, info_hash: str | bytes) -> TorrentHandle | None:
         """A torrent by any of its info hashes, see :func:`.wire_hash`"""
         return self._by_hash.get(wire_hash(info_hash))
 
@@ -237,7 +247,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
             await t.stop()
             self._forget(t)
 
-    async def _run_torrent(self, t: TorrentState) -> None:
+    async def _run_torrent(self, t: TorrentHandle) -> None:
         try:
             await t.run()
         except Exception:
@@ -245,7 +255,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         finally:
             self._forget(t)
 
-    def _forget(self, t: TorrentState) -> None:
+    def _forget(self, t: TorrentHandle) -> None:
         # removing a torrent forgets it, and so does it stopping running afterwards
         if t not in self._torrents:
             return
@@ -253,34 +263,34 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
         for info_hash in t.info_hashes:
             if self._by_hash.get(info_hash) is t:
                 del self._by_hash[info_hash]
-        self._call("removed", t)
+        self._call(Event.REMOVED, t)
 
     # ---- fetching ----
 
-    def want(self, t: TorrentState, pieces: Iterable[PieceIndex] | None = None) -> None:
-        """See :meth:`.TorrentState.want`"""
+    def want(self, t: TorrentHandle, pieces: Iterable[PieceIndex] | None = None) -> None:
+        """See :meth:`.TorrentHandle.want`"""
         t.want(pieces)
 
-    def have(self, t: TorrentState) -> Bitfield:
-        """See :attr:`.TorrentState.have`"""
+    def have(self, t: TorrentHandle) -> Bitfield:
+        """See :attr:`.TorrentHandle.have`"""
         return t.have
 
     async def fetch(
         self,
-        t: TorrentState,
+        t: TorrentHandle,
         pieces: Iterable[PieceIndex] | None = None,
         *,
         timeout: float | None = None,
     ) -> None:
-        """See :meth:`.TorrentState.fetch`"""
+        """See :meth:`.TorrentHandle.fetch`"""
         await t.fetch(pieces, timeout=timeout)
 
-    async def read(self, t: TorrentState, path: str, start: int, end: int) -> bytes:
-        """See :meth:`.TorrentState.read`"""
+    async def read(self, t: TorrentHandle, path: str, start: int, end: int) -> bytes:
+        """See :meth:`.TorrentHandle.read`"""
         return await t.read(path, start, end)
 
-    async def fetch_file(self, t: TorrentState, path: str) -> Path:
-        """See :meth:`.TorrentState.fetch_file`"""
+    async def fetch_file(self, t: TorrentHandle, path: str) -> Path:
+        """See :meth:`.TorrentHandle.fetch_file`"""
         return await t.fetch_file(path)
 
     # ---- incoming connections ----
