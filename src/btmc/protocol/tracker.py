@@ -94,7 +94,7 @@ async def _http_announce(
             headers={"Accept-Encoding": "gzip"},
             timeout=None,
         )
-        # httpx also decodes a redirect's whole body when it follows one, so we follow them ourselves
+        # httpx also decodes a redirect's whole body when it follows one
         for _ in range(config.max_redirects + 1):
             response = await http.send(sending, stream=True, follow_redirects=False)
             stack.push_async_callback(response.aclose)
