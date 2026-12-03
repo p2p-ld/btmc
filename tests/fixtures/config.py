@@ -33,8 +33,6 @@ def log_dir(
 
 @pytest.fixture
 def config(request: pytest.FixtureRequest, tmp_path: Path, state_dir: Path) -> Config:
-    """
-    Parametrize indirectly with a dict of overrides, like ``{"peers": PeerConfig(pipeline_depth=1)}``.
-    """
+    """Parametrize indirectly with a dict of overrides"""
     paths = PathConfig(download_dir=tmp_path, state_dir=state_dir)
     return Config(paths=paths, **getattr(request, "param", {}))

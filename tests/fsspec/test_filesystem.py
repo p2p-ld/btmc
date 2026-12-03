@@ -47,13 +47,13 @@ def fs(make_fs, fs_options) -> TorrentFileSystem:
     return make_fs(**fs_options)
 
 
-def test_ls_root(fs, torrents):
+def test_ls_root(fs, torrent_models):
     """The root lists every torrent the registry can find"""
-    assert fs.ls("", detail=False) == sorted(torrent_name(t) for t in torrents.values())
+    assert fs.ls("", detail=False) == sorted(torrent_name(t) for t in torrent_models.values())
 
 
-def test_ls_and_info(fs, torrent):
-    name = torrent_name(torrent)
+def test_ls_and_info(fs, torrent_model):
+    name = torrent_name(torrent_model)
     assert fs.ls(f"torrent://{name}", detail=False) == [f"{name}/{p}" for p in TOP_LEVEL]
     assert fs.ls(f"{name}/sub", detail=False) == [f"{name}/sub/mid.bin"]
     assert fs.info(f"{name}/sub/mid.bin") == {
@@ -71,8 +71,8 @@ def test_ls_and_info(fs, torrent):
         fs.info("nope/big.bin")
 
 
-def test_cat_file(fs, torrent, test_data):
-    name = torrent_name(torrent)
+def test_cat_file(fs, torrent_model, test_data):
+    name = torrent_name(torrent_model)
     big = (test_data / "testdata" / "big.bin").read_bytes()
     assert fs.cat_file(f"{name}/big.bin", start=100_000, end=100_100) == big[100_000:100_100]
     assert fs.cat_file(f"{name}/big.bin", start=-10) == big[-10:]
@@ -80,9 +80,9 @@ def test_cat_file(fs, torrent, test_data):
     assert fs.cat_file(f"torrent://{name}/small.txt") == small
 
 
-def test_open_fetches_only_what_is_read(fs, torrent, test_data):
+def test_open_fetches_only_what_is_read(fs, torrent_model, test_data):
     """Seeking and reading an open file fetches just the pieces under each read"""
-    name = torrent_name(torrent)
+    name = torrent_name(torrent_model)
     big = (test_data / "testdata" / "big.bin").read_bytes()
     start = 5 * PIECE_LENGTH + 7
     with fs.open(f"{name}/big.bin") as f:
@@ -98,9 +98,9 @@ def test_open_fetches_only_what_is_read(fs, torrent, test_data):
     assert set(t.have) == under_reads
 
 
-def test_get_file(fs, torrent, test_data, tmp_path):
+def test_get_file(fs, torrent_model, test_data, tmp_path):
     """Getting a file fetches all of it, and copies it out"""
-    name = torrent_name(torrent)
+    name = torrent_name(torrent_model)
     for path in ("sub/mid.bin", "empty.dat"):
         dest = tmp_path / "out" / path.replace("/", "_")
         dest.parent.mkdir(exist_ok=True)
@@ -116,9 +116,9 @@ def test_torrent_file_path(fs, torrent_file, test_data):
     assert fs.cat_file(f"torrent://{torrent_file}/small.txt") == small
 
 
-def test_zip_chaining(fs_options, torrent):
+def test_zip_chaining(fs_options, torrent_model):
     """fsspec's zip filesystem reads a member of a WACZ in a torrent, fetching as it goes"""
-    name = torrent_name(torrent)
+    name = torrent_name(torrent_model)
     url = f"zip://pages/pages.jsonl::torrent://{name}/crawl.wacz"
     with fsspec.open(url, torrent=fs_options) as f:
         lines = f.read().decode().splitlines()
@@ -126,12 +126,12 @@ def test_zip_chaining(fs_options, torrent):
 
 
 @pytest.mark.limits
-def test_torrents_past_the_limits(make_fs, torrent_file, torrent):
+def test_torrents_past_the_limits(make_fs, torrent_file, torrent_model):
     """.torrent files are read with the config's limits, and ones past them aren't found"""
     config = Config(torrents=TorrentConfig(load_limits=LoadLimits(max_pieces=1)))
     fs = make_fs(torrent_dirs=[torrent_file.parent], config=config)
-    assert fs.registry.get(torrent_name(torrent)) is None
-    assert make_fs(torrent_dirs=[torrent_file.parent]).registry.get(torrent_name(torrent))
+    assert fs.registry.get(torrent_name(torrent_model)) is None
+    assert make_fs(torrent_dirs=[torrent_file.parent]).registry.get(torrent_name(torrent_model))
 
 
 def test_download_dir_goes_in_config(make_fs, tmp_path):

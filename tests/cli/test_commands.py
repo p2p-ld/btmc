@@ -1,13 +1,11 @@
 """The commands, run the way a shell would run them"""
 
-import errno
 import logging
 
 import pytest
 from click.testing import CliRunner
 
 from btmc.cli.main import main
-from btmc.storage import PieceStore
 from btmc.utils import torrent_name
 
 from ..fixtures import ZIP_MEMBERS
@@ -15,7 +13,7 @@ from ..fixtures import ZIP_MEMBERS
 pytestmark = pytest.mark.libtorrent
 
 
-def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
+def test_fetch_everything(torrent_file, torrent_model, seeders, tmp_path):
     """Without PIECES, fetch gets the whole torrent"""
     dest = tmp_path / "dest"
     result = CliRunner().invoke(
@@ -32,30 +30,22 @@ def test_fetch_everything(torrent_file, torrent, seeders, tmp_path):
         ],
     )
     assert result.exit_code == 0, result.output
-    assert torrent.check(dest)
+    assert torrent_model.check(dest)
 
 
-def test_fetch_fails_when_the_torrent_does(torrent_file, seeders, tmp_path, monkeypatch):
+def test_fetch_fails_when_the_torrent_does(torrent_file, torrent_model, seeders, tmp_path):
     """A torrent that stops because something went wrong fails the command, saying what"""
-
-    async def full(*args: object) -> None:
-        raise OSError(errno.ENOSPC, "No space left on device")
-
-    monkeypatch.setattr(PieceStore, "write", full)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    # a file where the torrent's directory goes, so its files can't be written
+    (dest / torrent_model.info.name).touch()
     result = CliRunner().invoke(
         main,
-        [
-            "fetch",
-            str(torrent_file),
-            str(tmp_path / "dest"),
-            "--no-trackers",
-            "--peer",
-            str(seeders[0].addr),
-        ],
+        ["fetch", str(torrent_file), str(dest), "--no-trackers", "--peer", str(seeders[0].addr)],
     )
     assert result.exit_code == 1
     assert "something went wrong with" in result.output
-    assert "No space left on device" in result.output
+    assert "Not a directory" in result.output or "File exists" in result.output
 
 
 @pytest.mark.parametrize(
@@ -134,7 +124,7 @@ def test_zip_lists_members(torrent_file, seeders, tmp_path):
 
 
 @pytest.mark.parametrize("clear", [True, False])
-def test_mount_clear_cache(torrent_file, torrent, tmp_path, state_dir, monkeypatch, clear):
+def test_mount_clear_cache(torrent_file, torrent_model, tmp_path, state_dir, monkeypatch, clear):
     """
     --clear-cache deletes what's been fetched for this torrent before mounting,
     and its resume files, and no more
@@ -146,9 +136,9 @@ def test_mount_clear_cache(torrent_file, torrent, tmp_path, state_dir, monkeypat
     mounted = []
     monkeypatch.setattr(fuse, "mount", lambda *args: mounted.append(args))
     cache = tmp_path / "cache"
-    fetched = cache / torrent_name(torrent) / "fetched.bin"
+    fetched = cache / torrent_name(torrent_model) / "fetched.bin"
     other = cache / "another-torrent" / "fetched.bin"
-    resume = state_dir / "resume" / torrent_name(torrent) / "elsewhere.have"
+    resume = state_dir / "resume" / torrent_name(torrent_model) / "elsewhere.have"
     other_resume = state_dir / "resume" / "another-torrent" / "elsewhere.have"
     for path in (fetched, other, resume, other_resume):
         path.parent.mkdir(parents=True)
