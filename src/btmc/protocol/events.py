@@ -323,7 +323,9 @@ class Stateful(CallbackMixin[S, E]):
     async def wait_state(self, *states: S) -> None:
         """
         Return once it's in one of the states, right away if it's in one already.
-        Entering one counts, even if it's left again before the waiter wakes up.
+        Note that it is possible for the object to be in a different state upon the caller waking
+        and running, because the eventloop will not necessarily scheduler the caller next.
+        Returning from this just means that the state was *entered* since the caller waited.
         """
         if self._state in states:
             return
