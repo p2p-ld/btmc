@@ -78,6 +78,8 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
         Worker threads hash checking pieces, across all torrents.
         Pass it as the ``limiter`` of ``anyio.to_thread.run_sync``.
         """
+        self.files = anyio.CapacityLimiter(config.torrents.max_open_files)
+        """Torrents' files open at once, across all torrents, see :class:`.PieceStore`"""
         self._banned: set[Addr] = set()
         self._tracker_backoffs: dict[str, _TrackerBackoff] = {}
         self._log = init_logger("protocol.shared", config)

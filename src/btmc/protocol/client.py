@@ -14,6 +14,7 @@ from anyio.abc import IPSockAddrType, SocketAttribute, SocketListener, TaskGroup
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
+from btmc import system
 from btmc.callbacks import CallbackMixin
 from btmc.config import Config
 from btmc.exceptions import RESOURCE_ERRORS, ClientError, PeerError
@@ -84,8 +85,10 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
 
     async def start(self) -> None:
         """
-        Open the HTTP client, start listening if we do, and load saved state,
-        returning once the client is running. Raises RuntimeError if it was started before.
+        Make room for the files the client can have open, open the HTTP client,
+        start listening if we do, and load saved state, returning once the client is running.
+        Raises RuntimeError if it was started before, and ClientError if the system won't allow
+        as many open files as the client is configured for.
         """
         if self._task is not None:
             raise RuntimeError("a client can only be started once")
@@ -114,6 +117,7 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
 
     async def _run(self, ready: asyncio.Future) -> None:
         try:
+            self._raise_max_file_descriptors()
             async with contextlib.AsyncExitStack() as stack:
                 # start listeners
                 http = await stack.enter_async_context(httpx.AsyncClient())
@@ -353,3 +357,15 @@ class Client(CallbackMixin[ClientEvent, [TorrentState]]):
                 # including when the client stops while we wait for the handshake
                 if not accepted:
                     await anyio.aclose_forcefully(connection)
+
+    def _raise_max_file_descriptors(self) -> None:
+        needed = self.config.total_file_descriptors
+        try:
+            raised = system.raise_max_file_descriptors(needed)
+        except (ValueError, OSError) as e:
+            raise ClientError(
+                f"the client can have {needed} files open, but the system won't allow it: "
+                "lower connections.client, max_handshaking or max_open_files"
+            ) from e
+        if raised is not None:
+            self._log.info("raised the limit on open files from %d to %d", *raised)

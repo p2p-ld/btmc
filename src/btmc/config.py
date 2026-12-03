@@ -1,7 +1,6 @@
 import dataclasses
 import ipaddress
 import os
-import sys
 import tomllib
 import warnings
 from dataclasses import dataclass
@@ -13,8 +12,7 @@ from typing import Any, Self
 import platformdirs
 from torrent_models import LoadLimits
 
-if sys.platform != "win32":
-    import resource
+from btmc import system
 
 CONFIG_FILE = "btmc.toml"
 """Where :meth:`.Config.from_toml` looks by default, in the current directory"""
@@ -54,10 +52,10 @@ class Connections:
 
     client: int | None = 200
     """
-    Across all torrents. Lowered with a warning if, with the incoming connections waiting
-    for a handshake, it's more than the process can have files open (not on Windows).
-    Running out of file descriptors anyway, with other files open, is waited out
-    where it happens.
+    Across all torrents. With the incoming connections waiting for a handshake and the
+    torrents' open files, it's how many file descriptors the client needs: it raises the
+    process's limit to make room for them when it starts. Lowered with a warning if
+    that's more than the system allows (not on Windows).
     """
     torrent: int | None = 30
     """In each torrent"""
@@ -154,6 +152,11 @@ class TorrentConfig:
 
     hash_threads: int = dataclasses.field(default_factory=lambda: os.cpu_count() or 1)
     """Pieces being hash checked at once, across all torrents. Defaults to the number of CPUs."""
+    max_open_files: int = 40
+    """
+    Torrents' files open at once, to read or write pieces, across all torrents.
+    More reads and writes wait for one to finish. Defaults to libtorrent's.
+    """
     max_pieces_checking: int = 16
     """
     Pieces per torrent that are complete and waiting for their hash check, held in memory.
@@ -212,25 +215,6 @@ class PeerConfig:
     def __post_init__(self) -> None:
         if isinstance(self.connections, dict):
             self.connections = Connections(**self.connections)
-        self._clamp_connections()
-
-    def _clamp_connections(self) -> None:
-        """
-        Ensure that the max connections are below the allowed open files by the OS.
-        If they are above it, clamp to max_open - max_handshaking
-        """
-        if sys.platform != "win32":
-            files, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
-            if files != resource.RLIM_INFINITY:
-                most = max(1, files - self.max_handshaking)
-                client = self.connections.client
-                if client is None or client > most:
-                    warnings.warn(
-                        f"connections.client is {client}, but only {files} files can be open, "
-                        f"the value has been clamped to {most}",
-                        stacklevel=4,
-                    )
-                    self.connections = dataclasses.replace(self.connections, client=most)
 
 
 @dataclass
@@ -309,6 +293,40 @@ class Config:
             if isinstance(value := getattr(self, field.name), dict):
                 assert isinstance(field.type, type)
                 setattr(self, field.name, field.type(**value))
+        self._clamp_connections()
+
+    @property
+    def total_file_descriptors (self) -> int | None:
+        """
+        The most file descriptors the client can have open: peer connections,
+        incoming connections waiting for their handshake, and torrents' open files.
+        None if connections aren't limited.
+        """
+        client = self.peers.connections.client
+        if client is None:
+            return None
+        return client + self.peers.max_handshaking + self.torrents.max_open_files
+
+    def _clamp_connections(self) -> None:
+        """
+        Ensure that :attr:`.total_max_descriptors` is below the hard limit on open files,
+        which is the most the client can raise the process's limit to when it starts.
+        If it isn't, clamp the connections to what's left.
+        """
+        files = system.max_open_files()
+        total = self.total_file_descriptors
+        if files is not None and (total is None or total > files):
+            most = max(1, files - self.peers.max_handshaking - self.torrents.max_open_files)
+            warnings.warn(
+                f"connections.client is {self.peers.connections.client}, "
+                f"but only {files} files can be open, "
+                f"with {self.peers.max_handshaking} waiting for a handshake and "
+                f"{self.torrents.max_open_files} of torrents' files, "
+                f"so it has been clamped to {most}",
+                stacklevel=4,
+            )
+            connections = dataclasses.replace(self.peers.connections, client=most)
+            self.peers = dataclasses.replace(self.peers, connections=connections)
 
     @classmethod
     def from_toml(cls, path: Path | str | None = None, **settings: Any) -> Self:

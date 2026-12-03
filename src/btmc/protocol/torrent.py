@@ -99,13 +99,11 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         super().__init__(TorrentStatus)
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         resume_path = shared.config.paths.state_dir / "resume" / self.name / f"{root_key}.have"
-        self.store = PieceStore(root, self.n_pieces, resume_path)
+        self.store = PieceStore(root, self.n_pieces, resume_path, shared.files)
         self.smart_ban = SmartBan()
         self._blocks: dict[PieceIndex, dict[BlockOffset, tuple[bytes, Addr]]] = {}
         """The blocks of pieces being downloaded or waiting to be checked, and who sent them"""
         self._to_check, self._checks = anyio.create_memory_object_stream[PieceIndex](math.inf)
-        self._have_lock = anyio.Lock()
-        """Held while saving that we have a piece, see :meth:`._check`"""
 
         self.status = TorrentStatus.STOPPED
         self._error: Exception | None = None
@@ -164,7 +162,7 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         end = min(end, file.length)
         pieces = self.layout.byte_range_pieces(path, start, end)
         await self.fetch(piece.piece_idx for piece in pieces)
-        return await anyio.to_thread.run_sync(self.store.read, file.download_path, start, end)
+        return await self.store.read(file.download_path, start, end)
 
     async def fetch_file(self, path: str) -> Path:
         """
@@ -245,21 +243,17 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         so a check that's cut short starts again next time.
         """
         paths = [f.download_path for f in self.torrent.files]
-        if await anyio.to_thread.run_sync(self.store.any_exist, paths):
+        if self.store.any_exist(paths):
             self._log.info("no resume file, checking the data already on disk")
             for index in range(self.n_pieces):
-                if await anyio.to_thread.run_sync(
-                    self._on_disk, index, limiter=self.shared.hashing
+                piece_range = self.layout.piece_range(index)
+                blocks = await self.store.read_piece(piece_range)
+                if blocks is not None and await anyio.to_thread.run_sync(
+                    piece_range.validate_data, blocks, limiter=self.shared.hashing
                 ):
                     self.picker.found([index])
             self._log.info("found %d of %d pieces on disk", self.picker.have.count(), self.n_pieces)
-        await anyio.to_thread.run_sync(self.store.create_resume, self.have)
-
-    def _on_disk(self, index: PieceIndex) -> bool:
-        """Whether a piece is on disk and passes its check. Blocks."""
-        piece_range = self.layout.piece_range(index)
-        blocks = self.store.read_piece(piece_range)
-        return blocks is not None and piece_range.validate_data(blocks)
+        await self.store.create_resume(self.have)
 
     def _block_arrived(self, block: Block, data: bytes, sender: Addr) -> None:
         if self.picker.received(block):
@@ -286,10 +280,9 @@ class TorrentState(CallbackMixin[TorrentStatus, ["TorrentState"]]):
         )
         if ok:
             # pieces never overlap, so they can be written in any order, at the same time
-            await anyio.to_thread.run_sync(self.store.write, piece_range, blocks)
+            await self.store.write(piece_range, blocks)
             # saved before the piece passes, so whoever's waiting for it can rely on it
-            async with self._have_lock:
-                await anyio.to_thread.run_sync(self.store.save_have, piece.index)
+            await self.store.save_have(piece.index)
         self._verified(piece, ok)
 
     def _verified(self, piece: ReceivedPiece, ok: bool) -> None:
