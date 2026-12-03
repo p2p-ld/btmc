@@ -298,6 +298,21 @@ async def test_connections_per_ip(swarm, connect, incoming):
     assert swarm._should_connect(Addr.parse("10.0.0.2", 2), incoming=incoming)
 
 
+@pytest.mark.limits
+async def test_one_connection_per_peer_id(swarm, connect, pipe):
+    """A second connection from a peer we're connected to already closes, and the first stays"""
+    swarm.picker.want([0])
+    first, _ = await connect(1)
+    addr = Addr.parse("10.0.0.2", 1)
+    handshake = Handshake(swarm.info_hashes[0], first.remote_peer_id)
+    connection, _ = pipe
+    assert swarm.accept_connection(connection, addr, handshake)
+    second = swarm.peers[addr]
+    await second.wait_state(PeerState.STOPPING)
+    assert second.close_reason is CloseReason.DUPLICATE
+    assert not first.closed
+
+
 @pytest.mark.parametrize("version", ["hybrid"], indirect=True)
 async def test_ready_candidates(swarm):
     """
