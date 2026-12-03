@@ -29,8 +29,7 @@ async def new_swarm(
 ) -> Swarm:
     """
     A swarm for the torrent, with no trackers, that isn't running yet.
-    Parametrize indirectly with a dict of other arguments,
-    like ``{"trackers": None}`` for the torrent's own trackers.
+    Parametrize indirectly with a dict of kwargs
     """
     options = {"trackers": [], **getattr(request, "param", {})}
     picker = PiecePicker(torrent_model.layout, shared.config)
@@ -56,9 +55,9 @@ def names(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> No
     names: dict[str, str | Exception] = request.param
 
     async def resolve(self: DomainAddr) -> Addr:
-        ip = names.get(self.name, socket.gaierror(socket.EAI_NONAME, "not found"))
-        if isinstance(ip, Exception):
-            raise ip
+        ip = names.get(self.name)
+        if ip is None:
+            raise socket.gaierror(socket.EAI_NONAME, "not found")
         return Addr.parse(ip, self.port)
 
     monkeypatch.setattr(DomainAddr, "resolve", resolve)

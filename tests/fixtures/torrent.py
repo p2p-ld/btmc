@@ -37,7 +37,7 @@ def torrent_files(
 ) -> dict[TorrentVersion, Path]:
     """
     A .torrent file of the :func:`.test_data` for each version, made by torrent-models
-    the way libtorrent would make it, announcing to the :func:`.tracker`, all in one directory.
+    the way libtorrent would make it, announcing to the :func:`.tracker`.
     Clients that use their trackers need the :func:`.tracker` to be running.
     """
     src = test_data / "testdata"
@@ -62,10 +62,6 @@ def torrent_models(torrent_files: dict[TorrentVersion, Path]) -> dict[TorrentVer
 
 @pytest.fixture(params=list(TorrentVersion))
 def version(request: pytest.FixtureRequest) -> TorrentVersion:
-    """
-    Each torrent version in turn, for :func:`.torrent_file` and :func:`.torrent_model`.
-    Parametrize indirectly to use only some.
-    """
     return TorrentVersion(request.param)
 
 

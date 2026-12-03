@@ -22,10 +22,7 @@ async def new_client(config: Config) -> AsyncIterator[Client]:
 
 @pytest.fixture
 async def client(new_client: Client, tracker: MiniTracker) -> AsyncIterator[Client]:
-    """
-    The :func:`.new_client`, running. After the test it stops, and every torrent it had
-    has closed its connections and left the tracker's swarms.
-    """
+    """The :func:`.new_client`, running."""
     added: list[TorrentHandle] = []
     async with new_client as client:
         client.add_callback(Event.ADDED, added.append)
@@ -37,10 +34,7 @@ async def client(new_client: Client, tracker: MiniTracker) -> AsyncIterator[Clie
 
 @pytest.fixture
 async def one_torrent(client: Client, torrent_model: Torrent) -> TorrentHandle:
-    """
-    The torrent, added to the client with no trackers, so it has no peers unless given some,
-    once it's running
-    """
+    """The torrent, added to the running client with no trackers or peers"""
     t = client.add(torrent_model, trackers=[])
     await t.wait_state(TorrentState.RUNNING)
     return t
@@ -48,10 +42,7 @@ async def one_torrent(client: Client, torrent_model: Torrent) -> TorrentHandle:
 
 @pytest.fixture
 async def seeded(client: Client, torrent_model: Torrent, seeders: list[LtSeeder]) -> TorrentHandle:
-    """
-    The torrent, added to the client with no trackers, and the libtorrent seeders as peers,
-    once it's running
-    """
+    """The torrent, added to the running client with no trackers and libtorrent peers"""
     t = client.add(torrent_model, trackers=[], known_peers=[s.addr for s in seeders])
     await t.wait_state(TorrentState.RUNNING)
     return t

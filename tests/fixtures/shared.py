@@ -10,5 +10,4 @@ OUR_ID = b"A" * 20
 
 @pytest.fixture
 def shared(config: Config) -> Shared:
-    """What the torrents of a client share, with our peer id"""
     return Shared(config, OUR_ID)
