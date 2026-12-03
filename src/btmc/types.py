@@ -4,11 +4,15 @@ import re
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any, NamedTuple, Self
+from urllib.parse import urlsplit, urlunsplit
 
 import anyio
 import idna
+
+from btmc.exceptions import BadTrackerUrl
 
 type PieceIndex = int
 """Which piece of a torrent, counting from 0"""
@@ -154,3 +158,71 @@ def parse_addr(value: AnyAddr | str | Sequence[Any]) -> AnyAddr:
     if (ip := _parse_ip(host)) is not None:
         return Addr(ip, int(port))
     return DomainAddr(host, int(port))
+
+
+class TrackerScheme(StrEnum):
+    """The kinds of tracker we announce to"""
+
+    HTTP = "http"
+    HTTPS = "https"
+    UDP = "udp"
+
+    @property
+    def default_port(self) -> int | None:
+        """The port of a url that doesn't say. UDP tracker urls have to."""
+        return {TrackerScheme.HTTP: 80, TrackerScheme.HTTPS: 443}.get(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TrackerUrl:
+    """A tracker's announce url"""
+
+    scheme: TrackerScheme
+    host: AnyAddr
+    """The host and port the url names"""
+    path: str
+    query: str
+
+    @classmethod
+    def parse(cls, url: str) -> Self:
+        """
+        Raises BadTrackerUrl for a url we can't announce to: not HTTP(S) or UDP,
+        with spaces or control characters, or without a valid host and port,
+        like libtorrent's ``is_valid_tracker_url``
+        """
+        if any(c <= " " or c == "\x7f" for c in url):
+            raise BadTrackerUrl("url has spaces or control characters")
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError as e:
+            raise BadTrackerUrl(str(e)) from e
+        if parts.scheme not in TrackerScheme:
+            raise BadTrackerUrl("only HTTP and UDP trackers are supported")
+        scheme = TrackerScheme(parts.scheme)
+        if not parts.hostname:
+            raise BadTrackerUrl("tracker url has no host")
+        if port is None:
+            port = scheme.default_port
+        if port is None:
+            raise BadTrackerUrl(f"{scheme} tracker urls need a port")
+        try:
+            host = parse_addr((parts.hostname, port))
+        except ValueError as e:
+            raise BadTrackerUrl(str(e)) from e
+        return cls(scheme, host, parts.path, parts.query)
+
+    async def resolve(self) -> "ResolvedTrackerUrl":
+        """This url, with the IP address its host is at"""
+        ip = await self.host.resolve() if isinstance(self.host, DomainAddr) else self.host
+        return ResolvedTrackerUrl(self.scheme, self.host, self.path, self.query, ip)
+
+    def __str__(self) -> str:
+        return urlunsplit((self.scheme, str(self.host), self.path, self.query, ""))
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedTrackerUrl(TrackerUrl):
+    """A tracker url, and the IP address its host is at"""
+
+    ip: Addr

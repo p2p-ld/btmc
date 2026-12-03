@@ -54,6 +54,10 @@ class TrackerError(BtmcError):
     """The tracker didn't answer, refused, or sent something we can't use"""
 
 
+class BadTrackerUrl(TrackerError, ValueError):
+    """A tracker url we can't announce to: not HTTP(S) or UDP, or without a valid host and port"""
+
+
 class TrackerRefused(TrackerError):
     """
     The tracker answered, but refused the announce.

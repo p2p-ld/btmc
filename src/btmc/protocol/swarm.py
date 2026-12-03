@@ -8,7 +8,7 @@ from anyio.abc import TaskGroup
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
-from btmc.exceptions import TrackerError, TrackerRefused
+from btmc.exceptions import BadTrackerUrl, TrackerError, TrackerRefused
 from btmc.logging import init_logger
 from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import (
@@ -26,8 +26,8 @@ from btmc.protocol.messages import (
 from btmc.protocol.peer import CloseReason, Peer, PeerState
 from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
-from btmc.protocol.tracker import announce, check_url
-from btmc.types import Addr, AnyAddr, Block, DomainAddr, PieceIndex
+from btmc.protocol.tracker import announce
+from btmc.types import Addr, AnyAddr, Block, DomainAddr, PieceIndex, TrackerUrl
 from btmc.utils import info_hashes, torrent_name
 
 
@@ -206,9 +206,14 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def add_candidate(self, addr: Addr, info_hash: bytes) -> None:
         """
         A peer we could connect to, in the swarm for an info hash,
-        unless it's banned or blocked
+        unless it's banned, blocked, or at a privileged port we refuse
         """
-        if self.shared.is_banned(addr) or self.shared.is_blocked(addr):
+        client = self.config.client
+        if (
+            self.shared.is_banned(addr)
+            or self.shared.is_blocked(addr)
+            or (client.refuse_privileged_ports and addr.port in client.privileged_ports)
+        ):
             return
         candidate = self._candidates.setdefault(addr, _Candidate(info_hashes=[]))
         if info_hash not in candidate.info_hashes:
@@ -491,8 +496,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         trackers = []
         for url in dict.fromkeys(url for tier in tiers for url in tier):
             try:
-                check_url(url)
-            except TrackerError as e:
+                TrackerUrl.parse(url)
+            except BadTrackerUrl as e:
                 self._log.info("skipping tracker %r: %s", url, e)
             else:
                 trackers.append(url)

@@ -9,23 +9,31 @@ from anyio.abc import SocketAttribute
 
 from btmc import Config
 from btmc.config import TrackerConfig
-from btmc.exceptions import TrackerError
+from btmc.exceptions import BadTrackerUrl, TrackerError
 from btmc.protocol.messages import AnnounceRequest, AnnounceResponse
-from btmc.protocol.tracker import announce, check_url
-from btmc.types import Addr
+from btmc.protocol.tracker import announce
+from btmc.types import Addr, TrackerUrl
 
 REQUEST = AnnounceRequest(info_hash=bytes(20), peer_id=bytes(20), port=1)
 
+tracker_names = pytest.mark.parametrize(
+    "names",
+    [{"tracker.example": "10.0.0.1", "moved.example": "10.0.0.2", "inside.example": "127.0.0.1"}],
+    indirect=True,
+)
+"""For trackers given by name, one of them on this machine"""
 
+
+@pytest.mark.parametrize(
+    "config", [{"trackers": TrackerConfig(announce_timeout=0.2)}], indirect=True
+)
 @pytest.mark.limits
-async def test_unanswered_announce_times_out():
+async def test_unanswered_announce_times_out(config):
     """A tracker that doesn't answer fails the announce once the timeout is up, sent only once"""
     async with await anyio.create_udp_socket(local_host="127.0.0.1") as silent:
         url = f"udp://127.0.0.1:{silent.extra(SocketAttribute.local_port)}/announce"
         with pytest.raises(TrackerError):
-            await announce(
-                url, REQUEST, config=Config(trackers=TrackerConfig(announce_timeout=0.2))
-            )
+            await announce(url, REQUEST, config=config)
         packets = []
         with anyio.move_on_after(0.2):
             async for packet, _ in silent:
@@ -34,7 +42,7 @@ async def test_unanswered_announce_times_out():
 
 
 @pytest.mark.validation
-async def test_udp_junk_is_skipped():
+async def test_udp_junk_is_skipped(config):
     """
     Packets that are malformed, for another transaction, or of the wrong kind
     don't end the announce, since anyone can send them
@@ -71,16 +79,18 @@ async def test_udp_junk_is_skipped():
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(tracker)
-            response = await announce(url, REQUEST, config=Config())
+            response = await announce(url, REQUEST, config=config)
     assert response == AnnounceResponse(60, [Addr.parse("10.0.0.1", 80)])
 
 
+@pytest.mark.parametrize(
+    "config", [{"trackers": TrackerConfig(max_ignored_packets=4)}], indirect=True
+)
 @pytest.mark.limits
-async def test_udp_junk_is_limited():
+async def test_udp_junk_is_limited(config):
     """An announce fails after too many packets that aren't its answer"""
     async with await anyio.create_udp_socket(local_host="127.0.0.1") as fake:
         url = f"udp://127.0.0.1:{fake.extra(SocketAttribute.local_port)}/announce"
-        config = Config(trackers=TrackerConfig(max_ignored_packets=4))
 
         async def tracker() -> None:
             """Answer the connect just inside the limit, and the announce just past it"""
@@ -110,7 +120,7 @@ async def test_udp_junk_is_limited():
 )
 @pytest.mark.validation
 def test_url_ok(url):
-    check_url(url)
+    TrackerUrl.parse(url)
 
 
 @pytest.mark.parametrize(
@@ -133,14 +143,15 @@ def test_url_ok(url):
 )
 @pytest.mark.validation
 def test_url_bad(url):
-    with pytest.raises(TrackerError):
-        check_url(url)
+    with pytest.raises(BadTrackerUrl):
+        TrackerUrl.parse(url)
 
 
 @pytest.mark.parametrize("status", [200, 204, 301, 404, 500])
+@tracker_names
 @pytest.mark.validation
-async def test_only_http_200_is_an_answer(status):
-    answer = MagicMock(httpx.Response, status_code=status, headers={}, next_request=None)
+async def test_only_http_200_is_an_answer(status, names):
+    answer = MagicMock(httpx.Response, status_code=status, headers={}, has_redirect_location=False)
     answer.aiter_raw.return_value.__aiter__.return_value = [
         b"d8:intervali60e5:peers6:\x7f\x00\x00\x01\x1a\xe1e"
     ]
@@ -156,13 +167,16 @@ async def test_only_http_200_is_an_answer(status):
 
 
 @pytest.mark.parametrize("gzipped", [False, True])
+@tracker_names
 @pytest.mark.limits
-async def test_http_answer_size(gzipped):
+async def test_http_answer_size(gzipped, names):
     """An HTTP tracker's answer is limited in size, after unpacking it if it's gzipped"""
     peers = bytes([127, 0, 0, 1, 0x1A, 0xE1]) * 100
     body = b"d8:intervali60e5:peers600:" + peers + b"e"
     headers = {"Content-Encoding": "gzip"} if gzipped else {}
-    answer = MagicMock(httpx.Response, status_code=200, headers=headers, next_request=None)
+    answer = MagicMock(
+        httpx.Response, status_code=200, headers=headers, has_redirect_location=False
+    )
     answer.aiter_raw.return_value.__aiter__.return_value = [
         gzip.compress(body) if gzipped else body
     ]
@@ -177,10 +191,14 @@ async def test_http_answer_size(gzipped):
         await announce(url, REQUEST, config=config, http=http)
 
 
+@tracker_names
 @pytest.mark.limits
-async def test_http_unknown_encoding():
+async def test_http_unknown_encoding(names):
     answer = MagicMock(
-        httpx.Response, status_code=200, headers={"Content-Encoding": "br"}, next_request=None
+        httpx.Response,
+        status_code=200,
+        headers={"Content-Encoding": "br"},
+        has_redirect_location=False,
     )
     answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
     http = MagicMock(httpx.AsyncClient)
@@ -189,12 +207,13 @@ async def test_http_unknown_encoding():
         await announce("http://tracker.example/announce", REQUEST, config=Config(), http=http)
 
 
+@tracker_names
 @pytest.mark.limits
-async def test_http_redirects():
+async def test_http_redirects(names):
     """Redirects are followed up to the limit, without reading their bodies"""
-    moved = httpx.Request("GET", "http://moved.example/announce")
-    redirect = MagicMock(httpx.Response, status_code=301, headers={}, next_request=moved)
-    answer = MagicMock(httpx.Response, status_code=200, headers={}, next_request=None)
+    moved = {"Location": "http://moved.example/announce"}
+    redirect = MagicMock(httpx.Response, status_code=301, headers=moved, has_redirect_location=True)
+    answer = MagicMock(httpx.Response, status_code=200, headers={}, has_redirect_location=False)
     answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
     http = MagicMock(httpx.AsyncClient)
     url = "http://tracker.example/announce"
@@ -202,7 +221,7 @@ async def test_http_redirects():
 
     http.send.side_effect = [redirect, redirect, answer]
     assert await announce(url, REQUEST, config=config, http=http) == AnnounceResponse(60, [])
-    assert http.send.call_args.args == (moved,)
+    assert http.build_request.call_args.kwargs["headers"]["Host"] == "moved.example:80"
     redirect.aiter_raw.assert_not_called()
 
     http.send.side_effect = [redirect, redirect, redirect, answer]
@@ -210,13 +229,101 @@ async def test_http_redirects():
         await announce(url, REQUEST, config=config, http=http)
 
 
+@pytest.mark.parametrize(
+    "moved_to", ["http://tracker.example:0/announce", "http://inside.example/admin"]
+)
+@tracker_names
 @pytest.mark.validation
-async def test_http_redirect_checked():
+async def test_http_redirect_checked(moved_to, names):
     """A redirect to a url we wouldn't announce to isn't followed"""
-    moved = httpx.Request("GET", "http://tracker.example:0/announce")
-    redirect = MagicMock(httpx.Response, status_code=301, headers={}, next_request=moved)
+    moved = {"Location": moved_to}
+    redirect = MagicMock(httpx.Response, status_code=301, headers=moved, has_redirect_location=True)
     http = MagicMock(httpx.AsyncClient)
     http.send.return_value = redirect
     with pytest.raises(TrackerError):
         await announce("http://tracker.example/announce", REQUEST, config=Config(), http=http)
     http.send.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("http://127.0.0.1/announce", True),
+        ("http://127.0.0.1/announce.php?passkey=abc", True),
+        ("http://tracker.example/x?passkey=abc", True),
+        ("http://127.0.0.1/admin", False),
+        ("http://inside.example/admin", False),
+        ("http://127.0.0.1/announce/../admin", False),
+        ("http://127.0.0.1/announce%2F..%2Fadmin", False),
+        ("http://224.0.0.1/announce", False),
+        ("udp://224.0.0.1:6969/announce", False),
+    ],
+)
+@tracker_names
+@pytest.mark.network_policy
+async def test_blocked_tracker_addresses(url, allowed, names):
+    """
+    Like libtorrent, we don't announce to blocked addresses,
+    or to this machine unless the path is ``/announce``
+    """
+    answer = MagicMock(httpx.Response, status_code=200, headers={}, has_redirect_location=False)
+    answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
+    http = MagicMock(httpx.AsyncClient)
+    http.send.return_value = answer
+    if allowed:
+        assert await announce(url, REQUEST, config=Config(), http=http) == AnnounceResponse(60, [])
+    else:
+        with pytest.raises(TrackerError):
+            await announce(url, REQUEST, config=Config(), http=http)
+        http.send.assert_not_called()
+
+
+@tracker_names
+@pytest.mark.network_policy
+async def test_redirects_dont_change_announce_arguments(names):
+    """
+    A tracker url or a redirect can add arguments to an announce, like a passkey,
+    but not set ours, so nobody can make us announce something else to someone else
+    """
+    moved = {"Location": "http://moved.example/announce?token=t&info_hash=%00"}
+    redirect = MagicMock(httpx.Response, status_code=301, headers=moved, has_redirect_location=True)
+    answer = MagicMock(httpx.Response, status_code=200, headers={}, has_redirect_location=False)
+    answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
+    http = MagicMock(httpx.AsyncClient)
+    http.send.side_effect = [redirect, answer]
+    url = "http://tracker.example/announce?passkey=p&info_hash=%01&peer%5Fid=x"
+    assert await announce(url, REQUEST, config=Config(), http=http) == AnnounceResponse(60, [])
+    ours = (
+        f"info_hash={'%00' * 20}&peer_id={'%00' * 20}"
+        "&port=1&uploaded=0&downloaded=0&left=0&compact=1&numwant=50"
+    )
+    assert [call.args[1] for call in http.build_request.call_args_list] == [
+        f"http://10.0.0.1:80/announce?passkey=p&{ours}",
+        f"http://10.0.0.2:80/announce?token=t&{ours}",
+    ]
+
+
+@tracker_names
+@pytest.mark.network_policy
+async def test_http_announces_go_to_the_checked_address(names):
+    """
+    An announce goes to the address we checked, rather than the name being looked up again,
+    which could give another one. The name is in the Host header and TLS, as a redirect
+    relative to the url keeps it.
+    """
+    moved = {"Location": "/moved"}
+    redirect = MagicMock(httpx.Response, status_code=302, headers=moved, has_redirect_location=True)
+    answer = MagicMock(httpx.Response, status_code=200, headers={}, has_redirect_location=False)
+    answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
+    http = MagicMock(httpx.AsyncClient)
+    http.send.side_effect = [redirect, answer]
+    url = "https://tracker.example/announce"
+    assert await announce(url, REQUEST, config=Config(), http=http) == AnnounceResponse(60, [])
+    sent = [(call.args[1], call.kwargs) for call in http.build_request.call_args_list]
+    assert [url.split("?")[0] for url, _ in sent] == [
+        "https://10.0.0.1:443/announce",
+        "https://10.0.0.1:443/moved",
+    ]
+    for _, kwargs in sent:
+        assert kwargs["headers"]["Host"] == "tracker.example:443"
+        assert kwargs["extensions"] == {"sni_hostname": "tracker.example"}

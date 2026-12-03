@@ -96,10 +96,18 @@ class ClientConfig:
     Peers given as host names are looked up first. Defaults to :data:`.DEFAULT_IP_BLOCKLIST`;
     setting it replaces those, so include them to add to them.
     """
+    privileged_ports: set[int] = dataclasses.field(default_factory=lambda: set(range(1024)))
+    """Ports of system services, like 22 for SSH and 443 for HTTPS, which peers don't use"""
+    refuse_privileged_ports: bool = False
+    """
+    Never connect to peers at :attr:`.privileged_ports`, so a tracker can't turn swarms
+    against a service on one, like libtorrent's ``no_connect_privileged_ports``
+    """
 
     def __post_init__(self) -> None:
         # networks come from TOML as strings, raising ValueError for ones like 10.0.0.1/8
         self.ip_blocklist = [ipaddress.ip_network(net) for net in self.ip_blocklist]
+        self.privileged_ports = set(self.privileged_ports)
 
 
 @dataclass
@@ -182,9 +190,9 @@ class SwarmConfig:
     """How often to look for peers to connect to, when nothing else prompts it"""
     retry: float = 30
     """How long to wait before reconnecting to a peer that sent us data and then disconnected"""
-    backoff: float = 15
+    backoff: float = 30
     """How long to wait before retrying a peer that failed, doubled for each failure in a row"""
-    max_failures: int = 5
+    max_failures: int = 3
     """Failures in a row before giving up on a peer"""
 
 
@@ -192,11 +200,11 @@ class SwarmConfig:
 class PeerConfig:
     """Settings for each :class:`.Peer`"""
 
-    connect_timeout: float = 10
+    connect_timeout: float = 15
     handshake_timeout: float = 10
     request_timeout: float = 60
     """How long pending requests can go without a block arriving, before giving up on the peer"""
-    idle_timeout: float = 240
+    idle_timeout: float = 120
     """How long a peer can go without sending anything, when we're not waiting on it"""
     timeout_check_interval: float = 5
     """How often each peer checks the timeouts above, so how late they can be"""
