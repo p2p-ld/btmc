@@ -19,17 +19,27 @@ import ipaddress
 import struct
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from math import ceil
 from typing import Any, ClassVar, Self
-from urllib.parse import quote_from_bytes
+from urllib.parse import parse_qsl, quote, urlencode
 
 import bencode_rs
+import httpx
 from torrent_models.types.v2 import BLOCK_SIZE
 
 from btmc.exceptions import MalformedMessage, PeerError, TrackerError
-from btmc.types import Addr, AnyAddr, BlockLength, BlockOffset, PieceIndex, parse_addr
+from btmc.types import (
+    Addr,
+    AnyAddr,
+    BlockLength,
+    BlockOffset,
+    DomainAddr,
+    PieceIndex,
+    ResolvedTrackerUrl,
+    parse_addr,
+)
 
 PROTOCOL = b"BitTorrent protocol"
 UDP_MAGIC = 0x41727101980
@@ -453,21 +463,42 @@ class AnnounceRequest(TrackerMessage):
 
     action = TrackerAction.ANNOUNCE
 
-    def to_http(self) -> str:
-        """The query string of the announce url"""
-        params = [
-            f"info_hash={quote_from_bytes(self.info_hash, safe='')}",
-            f"peer_id={quote_from_bytes(self.peer_id, safe='')}",
-            f"port={self.port}",
-            f"uploaded={self.uploaded}",
-            f"downloaded={self.downloaded}",
-            f"left={self.left}",
-            "compact=1",
-            f"numwant={self.numwant}",
-        ]
+    def to_http(self, url: ResolvedTrackerUrl, http: httpx.AsyncClient) -> httpx.Request:
+        """
+        The GET announcing this to the tracker at a url. Its arguments replace any
+        the url has, so a tracker url or a redirect can add arguments, like a passkey,
+        but not choose ours. It goes to the address the url resolved to, rather than having
+        the name looked up again, which could give another one. The name goes in
+        the ``Host`` header and in TLS, so the tracker's certificate is checked against it.
+        """
+        # latin-1 turns each byte into one character and back, so binary values are kept
+        params: dict[str, bytes | int | str] = dict(
+            parse_qsl(url.query, keep_blank_values=True, encoding="latin-1")
+        )
+        params |= {
+            "info_hash": self.info_hash,
+            "peer_id": self.peer_id,
+            "port": self.port,
+            "uploaded": self.uploaded,
+            "downloaded": self.downloaded,
+            "left": self.left,
+            "compact": 1,
+            "numwant": self.numwant,
+        }
         if self.event:
-            params.append(f"event={self.event.name.lower()}")
-        return "&".join(params)
+            params["event"] = self.event.name.lower()
+        query = urlencode(params, safe="", encoding="latin-1", quote_via=quote)
+        sni = {"sni_hostname": url.host.name} if isinstance(url.host, DomainAddr) else {}
+        return http.build_request(
+            "GET",
+            str(replace(url, host=url.ip, query=query)),
+            # httpx would unpack any encoding whole, so we only take gzip,
+            # which the announce unpacks itself, so trackers can't zip bomb us
+            headers={"Host": str(url.host), "Accept-Encoding": "gzip"},
+            extensions=sni,
+            # the whole announce has one timeout, around it
+            timeout=None,
+        )
 
     def to_udp(self, connection_id: int, transaction_id: int) -> bytes:
         """

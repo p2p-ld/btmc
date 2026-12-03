@@ -464,6 +464,24 @@ async def test_configured_blocklist(new_swarm):
 
 
 @pytest.mark.parametrize(
+    "config",
+    [
+        {"client": ClientConfig(refuse_privileged_ports=False)},
+        {"client": ClientConfig(refuse_privileged_ports=True)},
+    ],
+    ids=["allowed", "refused"],
+    indirect=True,
+)
+@pytest.mark.network_policy
+async def test_privileged_ports(new_swarm):
+    """Like libtorrent, peers at privileged ports are only refused when we're told to"""
+    for port in [22, 1023, 1024]:
+        new_swarm.add_candidate(Addr.parse("10.0.0.1", port), new_swarm.info_hashes[0])
+    expected = {1024} if new_swarm.config.client.refuse_privileged_ports else {22, 1023, 1024}
+    assert {addr.port for addr in new_swarm._candidates} == expected
+
+
+@pytest.mark.parametrize(
     "names", [{"peer.example": "10.0.0.1", "blocked.example": "0.0.0.0"}], indirect=True
 )
 @pytest.mark.network_policy

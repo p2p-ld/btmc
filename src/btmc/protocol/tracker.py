@@ -1,17 +1,18 @@
 """Announcing to trackers, one call at a time"""
 
 import contextlib
+import re
 import secrets
 import socket
 import zlib
-from urllib.parse import urlsplit
+from urllib.parse import urljoin
 
 import anyio
 import httpx
 from anyio.abc import ConnectedUDPSocket, SocketAttribute
 
-from btmc.config import Config, TrackerConfig
-from btmc.exceptions import TrackerError, TrackerRefused
+from btmc.config import Config
+from btmc.exceptions import BadTrackerUrl, TrackerError, TrackerRefused
 from btmc.protocol.messages import (
     AnnounceRequest,
     AnnounceResponse,
@@ -22,28 +23,29 @@ from btmc.protocol.messages import (
     decode_http,
     decode_udp,
 )
-from btmc.types import parse_addr
+from btmc.types import ResolvedTrackerUrl, TrackerScheme, TrackerUrl
 
-_DEFAULT_PORTS = {"http": 80, "https": 443}
-"""Ports of trackers whose url doesn't say. UDP tracker urls have to."""
+_LOOPBACK_PATH = re.compile(r"/announce[^/\\%]*")
+"""
+The path an HTTP tracker on this machine has to have, like libtorrent's,
+so whatever listens there only ever gets what looks like an announce
+"""
 
 
-def check_url(url: str) -> None:
+def _check(tracker: ResolvedTrackerUrl, config: Config) -> None:
     """
-    Raise TrackerError if a tracker url is one we can't announce to:
-    not HTTP(S) or UDP, with spaces or control characters, or without a valid host and port.
-    Like libtorrent's ``is_valid_tracker_url``.
+    Raise TrackerError if a tracker is somewhere we don't announce to, like libtorrent:
+    an address in :attr:`.ClientConfig.ip_blocklist`, or this machine for an HTTP url
+    whose path isn't ``/announce`` (its ``ssrf_mitigation``)
     """
-    if any(c <= " " or c == "\x7f" for c in url):
-        raise TrackerError("url has spaces or control characters")
-    try:
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https", "udp"):
-            raise TrackerError("only HTTP and UDP trackers are supported")
-        port = _DEFAULT_PORTS.get(parts.scheme, 0) if parts.port is None else parts.port
-        parse_addr((parts.hostname or "", port))
-    except ValueError as e:
-        raise TrackerError(f"bad tracker url: {e}") from e
+    if any(tracker.ip.ip in net for net in config.client.ip_blocklist):
+        raise BadTrackerUrl(f"tracker is at a blocked address, {tracker.ip}")
+    if (
+        tracker.ip.ip.is_loopback
+        and tracker.scheme is not TrackerScheme.UDP
+        and not _LOOPBACK_PATH.fullmatch(tracker.path)
+    ):
+        raise BadTrackerUrl("a tracker on this machine has to be at /announce")
 
 
 async def announce(
@@ -64,46 +66,40 @@ async def announce(
     Args:
         url: the tracker's announce url
         request: what to announce
-        config: the timeout
+        config: the timeout, limits and blocklist
         http: an HTTP client to reuse between announces. Without one, each announce makes its own.
     """
-    check_url(url)
     try:
         with anyio.fail_after(config.trackers.announce_timeout):
-            if url.startswith("udp://"):
-                return await _udp_announce(url, request, config.trackers.max_ignored_packets)
-            return await _http_announce(url, request, http, config.trackers)
+            tracker = TrackerUrl.parse(url)
+            if tracker.scheme is TrackerScheme.UDP:
+                return await _udp_announce(tracker, request, config)
+            return await _http_announce(tracker, request, http, config)
     except (httpx.HTTPError, OSError) as e:
         raise TrackerError(f"announce to {url} failed: {e!r}") from e
 
 
 async def _http_announce(
-    url: str, request: AnnounceRequest, http: httpx.AsyncClient | None, config: TrackerConfig
+    url: TrackerUrl, request: AnnounceRequest, http: httpx.AsyncClient | None, config: Config
 ) -> AnnounceResponse:
-    sep = "&" if "?" in url else "?"
-    max_response = config.max_response_size
+    max_redirects = config.trackers.max_redirects
+    max_response = config.trackers.max_response_size
     async with contextlib.AsyncExitStack() as stack:
         if http is None:
             http = await stack.enter_async_context(httpx.AsyncClient())
-        # the whole announce has one timeout, in announce.
-        # httpx would unpack any encoding whole, so we only take gzip, and unpack it ourselves
-        # in order to avoid getting zip bombed by trackers
-        sending = http.build_request(
-            "GET",
-            f"{url}{sep}{request.to_http()}",
-            headers={"Accept-Encoding": "gzip"},
-            timeout=None,
-        )
-        # httpx also decodes a redirect's whole body when it follows one
-        for _ in range(config.max_redirects + 1):
+        # httpx also decodes a redirect's whole body when it follows one, so we follow them here
+        for _ in range(max_redirects + 1):
+            tracker = await url.resolve()
+            _check(tracker, config)
+            sending = request.to_http(tracker, http)
             response = await http.send(sending, stream=True, follow_redirects=False)
             stack.push_async_callback(response.aclose)
-            if response.next_request is None:
+            if not response.has_redirect_location:
                 break
-            sending = response.next_request
-            check_url(str(sending.url))
+            # against the url with its name: httpx would join it to the address we sent to
+            url = TrackerUrl.parse(urljoin(str(url), response.headers["Location"]))
         else:
-            raise TrackerError(f"tracker redirected more than {config.max_redirects} times")
+            raise TrackerError(f"tracker redirected more than {max_redirects} times")
         # like libtorrent, nothing but a 200 counts as an answer
         if response.status_code != 200:
             raise TrackerError(f"tracker answered with HTTP {response.status_code}")
@@ -133,11 +129,14 @@ async def _http_announce(
             return announced
 
 
-async def _udp_announce(url: str, request: AnnounceRequest, max_ignored: int) -> AnnounceResponse:
-    """BEP 15, for a url :func:`.check_url` passed, so it has a host and port"""
-    parts = urlsplit(url)
-    assert parts.hostname is not None and parts.port is not None
-    async with await anyio.create_connected_udp_socket(parts.hostname, parts.port) as sock:
+async def _udp_announce(
+    url: TrackerUrl, request: AnnounceRequest, config: Config
+) -> AnnounceResponse:
+    """BEP 15"""
+    tracker = await url.resolve()
+    _check(tracker, config)
+    max_ignored = config.trackers.max_ignored_packets
+    async with await anyio.create_connected_udp_socket(str(tracker.ip.ip), tracker.ip.port) as sock:
         ipv6 = sock.extra(SocketAttribute.family) == socket.AF_INET6
         txid = secrets.randbits(32)
         connect = Connect().to_udp(txid)

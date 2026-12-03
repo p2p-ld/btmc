@@ -1,3 +1,6 @@
+from unittest.mock import MagicMock
+
+import httpx
 import pytest
 
 from btmc.exceptions import MalformedMessage, PeerError, TrackerError
@@ -26,7 +29,7 @@ from btmc.protocol.messages import (
     decode_http,
     decode_udp,
 )
-from btmc.types import Addr, DomainAddr
+from btmc.types import Addr, DomainAddr, ResolvedTrackerUrl, TrackerScheme
 
 INFO_HASH = bytes(range(20))
 PEER_ID = bytes(range(20, 40))
@@ -168,12 +171,29 @@ REQUEST = AnnounceRequest(
 
 
 def test_announce_http():
-    """frozen value tests....."""
-    assert REQUEST.to_http() == (
-        "info_hash=%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%12%13"
-        "&peer_id=%14%15%16%17%18%19%1A%1B%1C%1D%1E%1F%20%21%22%23%24%25%26%27"
-        "&port=6881&uploaded=0&downloaded=1&left=2&compact=1&numwant=50&event=started"
+    """
+    frozen value tests.....
+    The announce goes to the address the url resolved to, with its name as the Host and in TLS
+    """
+    url = ResolvedTrackerUrl(
+        TrackerScheme.HTTPS,
+        DomainAddr("tracker.example", 443),
+        "/announce",
+        "",
+        Addr.parse("10.0.0.1", 443),
     )
+    http = MagicMock(httpx.AsyncClient)
+    REQUEST.to_http(url, http)
+    assert http.build_request.call_args.args == (
+        "GET",
+        "https://10.0.0.1:443/announce"
+        "?info_hash=%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%12%13"
+        "&peer_id=%14%15%16%17%18%19%1A%1B%1C%1D%1E%1F%20%21%22%23%24%25%26%27"
+        "&port=6881&uploaded=0&downloaded=1&left=2&compact=1&numwant=50&event=started",
+    )
+    kwargs = http.build_request.call_args.kwargs
+    assert kwargs["headers"]["Host"] == "tracker.example:443"
+    assert kwargs["extensions"] == {"sni_hostname": "tracker.example"}
 
 
 def test_udp_requests():
