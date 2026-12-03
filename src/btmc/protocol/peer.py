@@ -1,18 +1,17 @@
 """One connection to a peer"""
 
 import math
-from collections.abc import Callable
-from enum import Enum, StrEnum
-from typing import TYPE_CHECKING, Literal, Self, overload
+from enum import StrEnum, auto
+from typing import Literal, Self
 
 import anyio
 from anyio.streams.buffered import BufferedByteStream
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from torrent_models.types.v2 import BLOCK_SIZE
 
-from btmc.callbacks import CallbackMixin
 from btmc.exceptions import RESOURCE_ERRORS, MalformedMessage, PeerError
 from btmc.logging import init_logger
+from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import (
     Bitfield,
     BitfieldMessage,
@@ -78,41 +77,30 @@ class CloseReason(StrEnum):
         return self is CloseReason.MALFORMED_MESSAGE
 
 
-class PeerStatus(Enum):
+class PeerState(StrEnum):
     """What a connection to a peer is doing"""
 
-    CONNECTING = "connecting"
+    CONNECTING = auto()
     """
     Running, but not connected yet: waiting for a place in the connection limit,
     connecting, or waiting for the peer's handshake
     """
-    CONNECTED = "connected"
+    CONNECTED = auto()
     """Both handshakes are done, so messages go back and forth"""
-    STOPPING = "stopping"
+    STOPPING = auto()
     """Closing the connection, and :attr:`.Peer.close_reason` says why"""
-    STOPPED = "stopped"
-    """Not running: not started yet, or closed"""
+    STOPPED = auto()
+    """
+    Not running: not started yet, or closed. :attr:`.Peer.connected_at` says whether
+    it had connected before it closed.
+    """
 
 
-type PeerEvent = Literal["message", "released", "connected", "disconnected"]
-"""
-What callbacks can be added for, see :meth:`.Peer.add_callback`
-
-- ``"message"``: a message arrived that changes something. Called with the peer and the message.
-- ``"released"``: the peer won't answer requests we made, because it choked us or the
-  connection closed. Called with the peer and the blocks we'd asked for, in order.
-- ``"connected"``: both handshakes are done, so messages can go back and forth.
-  Called with the peer.
-- ``"disconnected"``: a connection that was ``"connected"`` has closed, and
-  :attr:`.Peer.close_reason` says why. Called with the peer.
-"""
-
-type MessageCallback = Callable[[Peer, PeerMessage], None]
-type ReleasedCallback = Callable[[Peer, list[Block]], None]
-type ConnectionCallback = Callable[[Peer], None]
+type PeerEvent = Literal[Event.MESSAGE, Event.RELEASED]
+"""What callbacks can be added for, apart from states, see :class:`.Event`"""
 
 
-class Peer(CallbackMixin[PeerEvent, ...]):
+class Peer(Stateful[PeerState, PeerEvent]):
     """
     Our end of a connection to a peer.
 
@@ -122,6 +110,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
     and blocks we didn't ask for. So do the requests it won't answer any more,
     when it chokes us or the connection closes. :meth:`.send` queues a message once it's running,
     and :meth:`.close` ends the connection, from anywhere.
+    Callbacks added for a :class:`.PeerState` are called with the peer as it enters it.
     A message whose length is wrong for its kind closes the connection before its body is read.
     Messages of extensions we don't speak are skipped, as if they never came.
 
@@ -153,8 +142,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         self.shared = shared
         self.config = shared.config
         self._log = init_logger("protocol.peer", self.config, str(addr))
-        super().__init__(PeerEvent)
-        self.status = PeerStatus.STOPPED
+        super().__init__(PeerState.STOPPED, PeerEvent)
         self.remote_peer_id: bytes | None = None
         """Set once the peer's handshake arrives"""
         self.connected_at: float | None = None
@@ -213,21 +201,6 @@ class Peer(CallbackMixin[PeerEvent, ...]):
         """Whether the connection ending counts against the peer when retrying it"""
         return self.close_reason is not None and self.close_reason.penalize
 
-    if TYPE_CHECKING:
-
-        @overload  # type: ignore[override]
-        def add_callback(self, event: Literal["message"], callback: MessageCallback) -> None: ...
-
-        @overload
-        def add_callback(self, event: Literal["released"], callback: ReleasedCallback) -> None: ...
-
-        @overload
-        def add_callback(
-            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-        ) -> None: ...
-
-        def add_callback(self, event: PeerEvent, callback: Callable[..., None]) -> None: ...
-
     # ---- the connection ----
 
     async def run(self) -> None:
@@ -242,7 +215,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             with anyio.CancelScope() as self._run_scope:
                 if self.closed:
                     return
-                self.status = PeerStatus.CONNECTING
+                self._set_state(PeerState.CONNECTING)
                 self._outgoing, outgoing = anyio.create_memory_object_stream[bytes](math.inf)
                 with self._outgoing, outgoing:
                     self._outgoing.send_nowait(
@@ -271,7 +244,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             self.close(CloseReason.STOPPING)
             raise
         finally:
-            self.status = PeerStatus.STOPPING
+            self._set_state(PeerState.STOPPING)
             # every way of ending gives a reason, except an error nothing handled,
             # which goes on to whoever runs the peer
             self.close(CloseReason.UNHANDLED_ERROR)
@@ -280,9 +253,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 if connection is not None:
                     await anyio.aclose_forcefully(connection)
             finally:
-                self.status = PeerStatus.STOPPED
-                if self.connected_at is not None:
-                    self._call("disconnected", self)
+                self._set_state(PeerState.STOPPED)
 
     async def _receive_loop(self, connection: BufferedByteStream) -> None:
         try:
@@ -290,8 +261,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                 handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
                 self._receive_handshake(handshake, anyio.current_time())
             self.connected_at = anyio.current_time()
-            self.status = PeerStatus.CONNECTED
-            self._call("connected", self)
+            self._set_state(PeerState.CONNECTED)
             while not self.closed:
                 length = int.from_bytes(await connection.receive_exactly(4))
                 if length:
@@ -313,7 +283,7 @@ class Peer(CallbackMixin[PeerEvent, ...]):
                     received = KeepAlive()
                 msg = self._receive(received, anyio.current_time())
                 if msg is not None:
-                    self._call("message", self, msg)
+                    self._call(Event.MESSAGE, self, msg)
         except MalformedMessage:
             self._log.exception("Malformed message")
             self.close(CloseReason.MALFORMED_MESSAGE)
@@ -463,4 +433,4 @@ class Peer(CallbackMixin[PeerEvent, ...]):
             return
         released = sorted(self.requests)
         self.requests.clear()
-        self._call("released", self, released)
+        self._call(Event.RELEASED, self, released)
