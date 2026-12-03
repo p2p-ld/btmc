@@ -296,7 +296,7 @@ class Config:
         self._clamp_connections()
 
     @property
-    def total_file_descriptors (self) -> int | None:
+    def total_file_descriptors(self) -> int | None:
         """
         The most file descriptors the client can have open: peer connections,
         incoming connections waiting for their handshake, and torrents' open files.

@@ -80,7 +80,7 @@ def test_soft_limit_unlimited(limits: list[tuple[int, int]], monkeypatch: pytest
     unlimited = resource.RLIM_INFINITY
     monkeypatch.setattr(resource, "getrlimit", lambda _: (unlimited, unlimited))
     assert system.raise_max_file_descriptors(None) is None
-    assert system.raise_max_file_descriptors(10 ** 9) is None
+    assert system.raise_max_file_descriptors(10**9) is None
     assert limits == []
 
 
