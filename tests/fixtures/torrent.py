@@ -1,3 +1,4 @@
+import hashlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -5,6 +6,8 @@ import anyio
 import pytest
 from torrent_models import Torrent, TorrentCreate, TorrentVersion
 from torrent_models.create import list_files
+from torrent_models.types import FileItem
+from torrent_models.types.v2 import BLOCK_SIZE
 
 from btmc import TorrentHandle
 from btmc.protocol.shared import Shared
@@ -16,6 +19,8 @@ from .tracker import TrackerUrls
 
 __all__ = [
     "new_torrent",
+    "padded_data",
+    "padded_torrent",
     "torrent",
     "torrent_dir",
     "torrent_file",
@@ -73,10 +78,45 @@ def torrent_file(version: TorrentVersion, torrent_files: dict[TorrentVersion, Pa
 
 @pytest.fixture
 def torrent_model(
-    version: TorrentVersion, torrent_models: dict[TorrentVersion, Torrent]
+    request: pytest.FixtureRequest,
+    version: TorrentVersion,
+    torrent_models: dict[TorrentVersion, Torrent],
 ) -> Torrent:
-    """The :func:`.torrent_file`, read with torrent-models"""
+    """
+    The :func:`.torrent_file`, read with torrent-models. Parametrize indirectly with
+    the name of a fixture to use the torrent it gives instead.
+    """
+    if hasattr(request, "param"):
+        return request.getfixturevalue(request.param)
     return torrent_models[version]
+
+
+@pytest.fixture
+def padded_data() -> bytes:
+    """
+    The data of :func:`.padded_torrent`: a file ``a`` that ends partway through the first
+    piece, padding, a piece of padding, and a file ``b``
+    """
+    a = b"a" * (BLOCK_SIZE + 100)
+    return a + bytes(2 * BLOCK_SIZE - len(a)) + bytes(2 * BLOCK_SIZE) + b"b" * BLOCK_SIZE
+
+
+@pytest.fixture
+def padded_torrent(padded_data: bytes) -> Torrent:
+    """A torrent whose first piece ends in padding, and whose second is all padding"""
+    piece_length = 2 * BLOCK_SIZE
+    pieces = [
+        hashlib.sha1(padded_data[i : i + piece_length]).digest()
+        for i in range(0, len(padded_data), piece_length)
+    ]
+    files = [
+        FileItem(path=["a"], length=BLOCK_SIZE + 100),
+        FileItem.padfile(BLOCK_SIZE - 100),
+        FileItem.padfile(piece_length),
+        FileItem(path=["b"], length=BLOCK_SIZE),
+    ]
+    info = {"name": "t", "piece length": piece_length, "pieces": b"".join(pieces), "files": files}
+    return Torrent.model_validate({"info": info})
 
 
 @pytest.fixture
