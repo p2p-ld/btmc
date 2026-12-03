@@ -6,14 +6,14 @@ import os
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Never
 
 import anyio
 import httpx
 
-from btmc.callbacks import CallbackMixin
 from btmc.config import Config
 from btmc.logging import init_logger
+from btmc.protocol.events import CallbackMixin, Event
 from btmc.types import Addr
 
 
@@ -24,12 +24,8 @@ class BanReason(StrEnum):
     MALFORMED_MESSAGE = "sent a malformed message"
 
 
-type SharedEvent = Literal["ban"]
-"""
-What callbacks can be added for, see :meth:`.Shared.add_callback`
-
-- ``"ban"``: a peer was banned. Called with its address.
-"""
+type SharedEvent = Literal[Event.BAN]
+"""What callbacks can be added for, see :class:`.Event`"""
 
 
 @dataclass
@@ -41,7 +37,7 @@ class _TrackerBackoff:
     retry_at: float
 
 
-class Shared(CallbackMixin[SharedEvent, [Addr]]):
+class Shared(CallbackMixin[Never, SharedEvent]):
     """
     What a client's torrents share, and the only way they share anything:
     who we are, limits on connections, announces and hashing, banned and blocked peers,
@@ -89,7 +85,7 @@ class Shared(CallbackMixin[SharedEvent, [Addr]]):
         """Stop every torrent from connecting to a peer"""
         self._log.warning("banning %s: %s", addr, reason)
         self._banned.add(addr)
-        self._call("ban", addr)
+        self._call(Event.BAN, addr)
 
     def is_banned(self, addr: Addr) -> bool:
         return addr in self._banned

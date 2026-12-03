@@ -19,9 +19,9 @@ from rich.progress import (
 from rich.text import Text
 
 from btmc.protocol.client import Client
+from btmc.protocol.events import Event
 from btmc.protocol.peer import Peer
-from btmc.protocol.picker import PieceState
-from btmc.protocol.torrent import TorrentState
+from btmc.protocol.torrent import TorrentHandle
 from btmc.types import PieceIndex
 
 NAME_WIDTH = 30
@@ -70,7 +70,7 @@ class TorrentProgress:
             redirect_stdout=sys.stdout.isatty(),
         )
         self._client: Client | None = None
-        self._bars: dict[TorrentState, _TorrentBar] = {}
+        self._bars: dict[TorrentHandle, _TorrentBar] = {}
 
     def __enter__(self) -> Self:
         self._progress.start()
@@ -88,8 +88,8 @@ class TorrentProgress:
         if self._client is not None:
             raise RuntimeError("already attached to a client")
         self._client = client
-        client.add_callback("added", self._added)
-        client.add_callback("removed", self._removed)
+        client.add_callback(Event.ADDED, self._added)
+        client.add_callback(Event.REMOVED, self._removed)
         for t in client.torrents:
             self._added(t)
 
@@ -97,17 +97,17 @@ class TorrentProgress:
         """Stop following the client's torrents, leaving their bars as they are"""
         if self._client is None:
             return
-        self._client.remove_callback("added", self._added)
-        self._client.remove_callback("removed", self._removed)
+        self._client.remove_callback(Event.ADDED, self._added)
+        self._client.remove_callback(Event.REMOVED, self._removed)
         for bar in self._bars.values():
             bar.close()
         self._bars.clear()
         self._client = None
 
-    def _added(self, t: TorrentState) -> None:
+    def _added(self, t: TorrentHandle) -> None:
         self._bars[t] = _TorrentBar(self._progress, t)
 
-    def _removed(self, t: TorrentState) -> None:
+    def _removed(self, t: TorrentHandle) -> None:
         bar = self._bars.pop(t)
         bar.close()
         self._progress.remove_task(bar.task)
@@ -116,7 +116,7 @@ class TorrentProgress:
 class _TorrentBar:
     """One torrent's bar, kept up to date by the torrent's events until it's closed"""
 
-    def __init__(self, progress: Progress, t: TorrentState):
+    def __init__(self, progress: Progress, t: TorrentHandle):
         self._progress = progress
         self._t = t
         self._requested: set[PieceIndex] = set()
@@ -128,17 +128,17 @@ class _TorrentBar:
         if len(name) > NAME_WIDTH:
             name = name[: NAME_WIDTH - 1] + "…"
         self.task: TaskID = progress.add_task(name, total=None, pieces=self._pieces(), peers=0)
-        t.picker.add_callback(PieceState.OPEN, self._opened)
-        t.picker.add_callback(PieceState.HAVE, self._had)
-        t.swarm.add_callback("connected", self._connected)
-        t.swarm.add_callback("disconnected", self._disconnected)
+        t.picker.add_callback(Event.PIECES_OPENED, self._opened)
+        t.picker.add_callback(Event.PIECES_HAD, self._had)
+        t.swarm.add_callback(Event.CONNECTED, self._connected)
+        t.swarm.add_callback(Event.DISCONNECTED, self._disconnected)
 
     def close(self) -> None:
         """Stop following the torrent"""
-        self._t.picker.remove_callback(PieceState.OPEN, self._opened)
-        self._t.picker.remove_callback(PieceState.HAVE, self._had)
-        self._t.swarm.remove_callback("connected", self._connected)
-        self._t.swarm.remove_callback("disconnected", self._disconnected)
+        self._t.picker.remove_callback(Event.PIECES_OPENED, self._opened)
+        self._t.picker.remove_callback(Event.PIECES_HAD, self._had)
+        self._t.swarm.remove_callback(Event.CONNECTED, self._connected)
+        self._t.swarm.remove_callback(Event.DISCONNECTED, self._disconnected)
 
     def _opened(self, pieces: list[PieceIndex]) -> None:
         for index in pieces:

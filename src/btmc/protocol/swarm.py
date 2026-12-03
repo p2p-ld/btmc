@@ -1,15 +1,16 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, overload
+from enum import StrEnum, auto
+from typing import Any, Literal
 
 import anyio
 from anyio.abc import TaskGroup
 from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
-from btmc.callbacks import CallbackMixin
 from btmc.exceptions import TrackerError, TrackerRefused
 from btmc.logging import init_logger
+from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import (
     AnnounceEvent,
     AnnounceRequest,
@@ -22,25 +23,28 @@ from btmc.protocol.messages import (
     Request,
     Unchoke,
 )
-from btmc.protocol.peer import CloseReason, ConnectionCallback, Peer
-from btmc.protocol.picker import PiecePicker, PieceState
+from btmc.protocol.peer import CloseReason, Peer, PeerState
+from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
 from btmc.protocol.tracker import announce, check_url
 from btmc.types import Addr, AnyAddr, Block, DomainAddr, PieceIndex
 from btmc.utils import info_hashes, torrent_name
 
-type SwarmEvent = Literal["block", "connected", "disconnected"]
-"""
-What callbacks can be added for, see :meth:`.Swarm.add_callback`
 
-- ``"block"``: a block we asked for arrived. Called with the block, its data,
-  and the address of the peer that sent it.
-- ``"connected"``: a peer's connection was made, see :data:`.PeerEvent`. Called with the peer.
-- ``"disconnected"``: a peer that was ``"connected"`` has gone, and isn't in
-  :attr:`.Swarm.peers` any more. Called with the peer.
-"""
+class SwarmState(StrEnum):
+    """Whether a swarm is running"""
 
-type BlockCallback = Callable[[Block, bytes, Addr], None]
+    STOPPED = auto()
+    """Not running: not started yet, or stopped"""
+    RUNNING = auto()
+    """Running, so it connects to peers, and takes their connections"""
+
+
+type SwarmEvent = Literal[Event.BLOCK, Event.CONNECTED, Event.DISCONNECTED]
+"""
+What callbacks can be added for, apart from states, see :class:`.Event`.
+A peer that's :attr:`.Event.DISCONNECTED` isn't in :attr:`.Swarm.peers` any more.
+"""
 
 
 @dataclass
@@ -52,7 +56,7 @@ class _Candidate:
     retry_at: float = 0
 
 
-class Swarm(CallbackMixin[SwarmEvent, ...]):
+class Swarm(Stateful[SwarmState, SwarmEvent]):
     """
     Manages the peers of one torrent
 
@@ -95,14 +99,14 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         known_peers: Sequence[AnyAddr] = (),
     ):
         self.picker = picker
-        picker.add_callback(PieceState.OPEN, self._opened)
-        picker.add_callback(PieceState.HAVE, self._had)
+        picker.add_callback(Event.PIECES_OPENED, self._opened)
+        picker.add_callback(Event.PIECES_HAD, self._had)
         self.shared = shared
-        shared.add_callback("ban", self._banned)
+        shared.add_callback(Event.BAN, self._banned)
 
         self.config = shared.config
         self._log = init_logger("protocol.swarm", self.config, torrent_name(torrent))
-        super().__init__(SwarmEvent)
+        super().__init__(SwarmState.STOPPED, SwarmEvent)
         self.n_pieces = torrent.layout.n_pieces
         self.piece_length = torrent.info.piece_length
         self.info_hashes = info_hashes(torrent)
@@ -124,36 +128,15 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
 
         self._candidates: dict[Addr, _Candidate] = {}
         self._tg: TaskGroup | None = None
+        """Where the peers and announces run, while it's running"""
         self._run_scope = anyio.CancelScope()
-        self._stopped = anyio.Event()
-
-    if TYPE_CHECKING:
-
-        @overload  # type: ignore[override]
-        def add_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
-
-        @overload
-        def add_callback(
-            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-        ) -> None: ...
-
-        def add_callback(self, event: SwarmEvent, callback: Callable[..., None]) -> None: ...
-
-        @overload  # type: ignore[override]
-        def remove_callback(self, event: Literal["block"], callback: BlockCallback) -> None: ...
-
-        @overload
-        def remove_callback(
-            self, event: Literal["connected", "disconnected"], callback: ConnectionCallback
-        ) -> None: ...
-
-        def remove_callback(self, event: SwarmEvent, callback: Callable[..., None]) -> None: ...
 
     async def run(self) -> None:
         """Run until stopped"""
         try:
             with self._run_scope:
                 async with anyio.create_task_group() as self._tg:
+                    self._set_state(SwarmState.RUNNING)
                     for url in self.trackers:
                         for info_hash in self.info_hashes:
                             self._tg.start_soon(self._announce_loop, url, info_hash)
@@ -170,8 +153,8 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         finally:
             self._tg = None
             # the client's other torrents can still ban peers after this one is gone
-            self.shared.remove_callback("ban", self._banned)
-            self._stopped.set()
+            self.shared.remove_callback(Event.BAN, self._banned)
+            self._set_state(SwarmState.STOPPED)
 
     async def stop(self) -> None:
         """Close every connection, and tell the trackers we stopped"""
@@ -181,8 +164,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         # the picker shuts off first so that waiters from fetch et al. return
         # waiters should not care about us letting trackers know we're stopping.
         with anyio.CancelScope(shield=True):
-            if self._tg is not None:
-                await self._stopped.wait()
+            await self.wait_state(SwarmState.STOPPED)
             with anyio.move_on_after(self.config.trackers.stopped_timeout):
                 async with anyio.create_task_group() as tg:
                     for url, info_hash in list(self.announced):
@@ -257,7 +239,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         """
         del self.peers[peer.addr]
         if peer.connected_at is not None:
-            self._call("disconnected", peer)
+            self._call(Event.DISCONNECTED, peer)
         if peer.close_reason is not None and peer.close_reason.ban:
             self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
         candidate = self._candidates.get(peer.addr)
@@ -313,7 +295,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
         """
         limit = self.config.peers.connections
         return (
-            self._tg is not None
+            self.state is SwarmState.RUNNING
             and self.picker.n_wanted > 0
             and (limit.torrent is None or len(self.peers) < limit.torrent)
             and (limit.ip is None or sum(a.ip == addr.ip for a in self.peers) < limit.ip)
@@ -324,9 +306,9 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
 
     def _start_peer(self, peer: Peer) -> None:
         assert self._tg is not None
-        peer.add_callback("message", self._handle_message)
-        peer.add_callback("released", self._released)
-        peer.add_callback("connected", self._peer_connected)
+        peer.add_callback(Event.MESSAGE, self._handle_message)
+        peer.add_callback(Event.RELEASED, self._released)
+        peer.add_callback(PeerState.CONNECTED, self._peer_connected)
         self._tg.start_soon(self._run_peer, peer)
         # only once its task exists, which always starts, even if it's canceled first,
         # so the task's finally always forgets it
@@ -379,7 +361,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
             self._fill(other)
 
     def _peer_connected(self, peer: Peer) -> None:
-        self._call("connected", peer)
+        self._call(Event.CONNECTED, peer)
 
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
         """Handle a message from a peer. A piece this completes goes on the queue to be checked."""
@@ -397,7 +379,7 @@ class Swarm(CallbackMixin[SwarmEvent, ...]):
                 peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
             case Piece(index=index, begin=begin, block=data):
                 self._downloaded += len(data)
-                self._call("block", Block(index, begin, len(data)), data, peer.addr)
+                self._call(Event.BLOCK, Block(index, begin, len(data)), data, peer.addr)
                 self._fill(peer)
 
     def _fill(self, peer: Peer) -> None:
