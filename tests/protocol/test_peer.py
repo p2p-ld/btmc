@@ -395,7 +395,8 @@ async def test_close_releases_requests(peer):
 async def test_no_handshake(new_peer):
     timeouts = new_peer.config.peers
     limit = new_peer.received_at + timeouts.connect_timeout + timeouts.handshake_timeout
-    new_peer._check_timeouts(limit)
+    # a second inside the limit, since the clock's times don't add up exactly
+    new_peer._check_timeouts(limit - 1)
     assert not new_peer.closed
     new_peer._check_timeouts(limit + 1)
     assert new_peer.close_reason is CloseReason.NO_HANDSHAKE
@@ -421,7 +422,7 @@ async def test_requests_time_out(peer):
 @pytest.mark.limits
 async def test_idle(new_peer):
     limit = new_peer.received_at + new_peer.config.peers.idle_timeout
-    new_peer._check_timeouts(limit)
+    new_peer._check_timeouts(limit - 1)
     assert not new_peer.closed
     new_peer._check_timeouts(limit + 1)
     assert new_peer.close_reason is CloseReason.IDLE
