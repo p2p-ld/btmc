@@ -2,7 +2,7 @@ import contextlib
 import errno
 import logging
 from collections.abc import AsyncGenerator
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import anyio
 import pytest
@@ -11,6 +11,7 @@ from anyio.streams.buffered import BufferedByteStream
 from btmc import Config, Peer
 from btmc.config import Connections, PeerConfig
 from btmc.exceptions import MalformedMessage, PeerError
+from btmc.protocol.events import Event
 from btmc.protocol.messages import (
     Bitfield,
     BitfieldMessage,
@@ -26,7 +27,7 @@ from btmc.protocol.messages import (
     Unchoke,
     Unknown,
 )
-from btmc.protocol.peer import CloseReason, PeerStatus
+from btmc.protocol.peer import CloseReason, PeerState
 from btmc.protocol.shared import Shared
 from btmc.types import Addr, Block
 
@@ -106,7 +107,7 @@ async def test_run(peers: Peers, caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.DEBUG, logger="btmc.protocol.peer")
     peer, remote = peers.linked()
     received: list[PeerMessage] = []
-    peer.add_callback("message", lambda _, msg: received.append(msg))
+    peer.add_callback(Event.MESSAGE, lambda _, msg: received.append(msg))
     async with running(peer):
         # handshaking
         assert await remote.receive_exactly(Handshake.LENGTH) == OUR_HANDSHAKE
@@ -134,7 +135,7 @@ async def test_split_anywhere(peers: Peers):
     """Bytes arrive in whatever chunks the network gives us"""
     peer, remote = peers.linked()
     received: list[PeerMessage] = []
-    peer.add_callback("message", lambda _, msg: received.append(msg))
+    peer.add_callback(Event.MESSAGE, lambda _, msg: received.append(msg))
     bits = BitfieldMessage(Bitfield(16, b"\xa0\x40"))
     data = THEIR_HANDSHAKE + bits.encode() + Unchoke().encode()
     async with running(peer):
@@ -194,7 +195,7 @@ async def test_closed_before_running(peers: Peers):
     with patch.object(peer.shared, "connections") as connections:
         await peer.run()
     connections.__aenter__.assert_not_called()
-    assert peer.status is PeerStatus.STOPPED
+    assert peer.state is PeerState.STOPPED
 
 
 @pytest.mark.parametrize(
@@ -258,7 +259,7 @@ async def test_unknown_messages_are_skipped(peers: Peers):
     """
     peer, remote = peers.linked()
     received: list[PeerMessage] = []
-    peer.add_callback("message", lambda _, msg: received.append(msg))
+    peer.add_callback(Event.MESSAGE, lambda _, msg: received.append(msg))
     async with running(peer):
         await remote.send(THEIR_HANDSHAKE)
         await anyio.wait_all_tasks_blocked()
@@ -276,7 +277,7 @@ async def test_incoming(peers: Peers):
     """A peer that connected to us has sent its handshake already, so messages come next"""
     peer, remote = peers.linked(incoming=True)
     received: list[PeerMessage] = []
-    peer.add_callback("message", lambda _, msg: received.append(msg))
+    peer.add_callback(Event.MESSAGE, lambda _, msg: received.append(msg))
     assert peer.remote_peer_id == THEIR_ID
     async with running(peer):
         assert await remote.receive_exactly(Handshake.LENGTH) == OUR_HANDSHAKE
@@ -285,46 +286,35 @@ async def test_incoming(peers: Peers):
     assert received == [Unchoke()]
 
 
-async def test_connection_events(peers: Peers):
-    """A peer says when both handshakes are done, and when that connection ends"""
-    peer, remote = peers.linked()
-    events: list[str] = []
-    peer.add_callback("connected", lambda _: events.append("connected"))
-    peer.add_callback("disconnected", lambda _: events.append("disconnected"))
-    async with running(peer):
-        await remote.receive_exactly(Handshake.LENGTH)
-        await anyio.wait_all_tasks_blocked()
-        assert events == []
-        await remote.send(THEIR_HANDSHAKE)
-        await anyio.wait_all_tasks_blocked()
-        assert events == ["connected"]
-    assert events == ["connected", "disconnected"]
-
-
-async def test_status(peers: Peers):
+async def test_state(peers: Peers):
     """
     A peer is stopped until it runs, connecting until both handshakes are done,
-    and stopped again by the time it says it's disconnected
+    and connected until it closes, and its callbacks hear about each state it enters
     """
     peer, remote = peers.linked()
-    statuses: list[PeerStatus] = []
-    peer.add_callback("disconnected", lambda _: statuses.append(peer.status))
-    assert peer.status is PeerStatus.STOPPED
+    entered: list[PeerState] = []
+    for state in PeerState:
+        peer.add_callback(state, lambda p: entered.append(p.state))
+    assert peer.state is PeerState.STOPPED
     async with running(peer):
         await remote.receive_exactly(Handshake.LENGTH)
-        assert peer.status is PeerStatus.CONNECTING
+        assert peer.state is PeerState.CONNECTING
         await remote.send(THEIR_HANDSHAKE)
         await anyio.wait_all_tasks_blocked()
-        assert peer.status is PeerStatus.CONNECTED
-    assert peer.status is PeerStatus.STOPPED
-    assert statuses == [PeerStatus.STOPPED]
+        assert peer.state is PeerState.CONNECTED
+    assert entered == [
+        PeerState.CONNECTING,
+        PeerState.CONNECTED,
+        PeerState.STOPPING,
+        PeerState.STOPPED,
+    ]
 
 
-async def test_disconnected_says_why(peers: Peers):
-    """By the time a peer says it's disconnected, it knows why"""
+async def test_stopped_says_why(peers: Peers):
+    """By the time a peer has stopped, it knows why"""
     peer, remote = peers.linked(incoming=True)
     reasons: list[CloseReason | None] = []
-    peer.add_callback("disconnected", lambda _: reasons.append(peer.close_reason))
+    peer.add_callback(PeerState.STOPPED, lambda p: reasons.append(p.close_reason))
     async with anyio.create_task_group() as tg:
         tg.start_soon(peer.run)
         await remote.receive_exactly(Handshake.LENGTH)
@@ -332,14 +322,15 @@ async def test_disconnected_says_why(peers: Peers):
     assert reasons == [CloseReason.CONNECTION_LOST]
 
 
-async def test_no_connection_events_without_a_handshake(peers: Peers):
+async def test_not_connected_without_a_handshake(peers: Peers):
+    """A peer whose handshake is wrong stops without having connected"""
     peer, remote = peers.linked()
-    events: list[str] = []
-    peer.add_callback("connected", lambda _: events.append("connected"))
-    peer.add_callback("disconnected", lambda _: events.append("disconnected"))
+    connected = Mock()
+    peer.add_callback(PeerState.CONNECTED, connected)
     await remote.send(Handshake(bytes(20), THEIR_ID).encode())
     await peer.run()
-    assert events == []
+    connected.assert_not_called()
+    assert peer.connected_at is None
 
 
 @pytest.mark.validation
@@ -450,7 +441,7 @@ async def test_requests(peers: Peers):
     """
     peer, remote = peers.linked(incoming=True)
     received: list[PeerMessage] = []
-    peer.add_callback("message", lambda _, msg: received.append(msg))
+    peer.add_callback(Event.MESSAGE, lambda _, msg: received.append(msg))
     async with running(peer):
         peer.send(Request(1, 0, 3))
         peer.send(Request(1, 16384, 3))
@@ -471,7 +462,7 @@ async def test_choke_releases_requests(peers: Peers):
     """A peer throws away our requests when it chokes us, so they're handed back, in order"""
     peer, remote = peers.linked(incoming=True)
     calls: list[list[Block]] = []
-    peer.add_callback("released", lambda _, blocks: calls.append(blocks))
+    peer.add_callback(Event.RELEASED, lambda _, blocks: calls.append(blocks))
     async with running(peer):
         await remote.send(Unchoke().encode())
         await anyio.wait_all_tasks_blocked()
@@ -490,7 +481,7 @@ async def test_choke_releases_requests(peers: Peers):
 async def test_close_releases_requests(peers: Peers):
     peer, _ = peers.linked(incoming=True)
     calls: list[list[Block]] = []
-    peer.add_callback("released", lambda _, blocks: calls.append(blocks))
+    peer.add_callback(Event.RELEASED, lambda _, blocks: calls.append(blocks))
     async with running(peer):
         peer.send(Request(1, 0, 3))
         peer.close(CloseReason.IDLE)
