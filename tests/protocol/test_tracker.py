@@ -75,6 +75,28 @@ async def test_udp_junk_is_skipped():
     assert response == AnnounceResponse(60, [Addr.parse("10.0.0.1", 80)])
 
 
+@pytest.mark.limits
+async def test_udp_junk_is_limited():
+    """An announce fails after too many packets that aren't its answer"""
+    async with await anyio.create_udp_socket(local_host="127.0.0.1") as fake:
+        url = f"udp://127.0.0.1:{fake.extra(SocketAttribute.local_port)}/announce"
+        config = Config(trackers=TrackerConfig(max_ignored_packets=4))
+
+        async def tracker() -> None:
+            """Answer the connect just inside the limit, and the announce just past it"""
+            for action, body in [(0, struct.pack(">Q", 7)), (1, struct.pack(">III", 60, 0, 0))]:
+                packet, addr = await fake.receive()
+                (txid,) = struct.unpack(">I", packet[12:16])
+                for _ in range(4 + action):
+                    await fake.sendto(struct.pack(">II", action, txid ^ 1) + body, *addr)
+                await fake.sendto(struct.pack(">II", action, txid) + body, *addr)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(tracker)
+            with pytest.raises(TrackerError, match="invalid packets"):
+                await announce(url, REQUEST, config=config)
+
+
 @pytest.mark.parametrize(
     "url",
     [

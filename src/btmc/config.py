@@ -249,6 +249,10 @@ class TrackerConfig:
     """The most bytes an HTTP tracker's answer can be, unpacked if it's compressed"""
     max_redirects: int = 3
     """Redirects to follow for one HTTP announce, checking each new url like the first"""
+    max_ignored_packets: int = 64
+    """
+    Packets a UDP tracker can send that aren't the expected announce response before failing
+    """
     announces: Announces = dataclasses.field(default_factory=Announces)
 
     def __post_init__(self) -> None:
