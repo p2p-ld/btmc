@@ -522,7 +522,12 @@ async def test_connections_waiting_for_a_handshake(client, one_torrent):
     Only so many connections that haven't sent a handshake are accepted at once,
     apart from the limit on peers' connections. More wait to be accepted until one is done.
     """
+    # FIXME: hack to wait on torrent running pending better fixtures.
+    running = anyio.Event()
+    one_torrent.add_callback(TorrentStatus.RUNNING, lambda _: running.set())
     one_torrent.want([0])
+    if one_torrent.status is not TorrentStatus.RUNNING:
+        await running.wait()
     shared = client._shared
     silent = [await anyio.connect_tcp("127.0.0.1", client.port) for _ in range(3)]
     with anyio.fail_after(1):

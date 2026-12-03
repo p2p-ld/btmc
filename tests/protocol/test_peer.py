@@ -353,9 +353,12 @@ def test_incoming_from_ourselves(make_pipe: MakePipe):
 async def test_keepalive(peers: Peers):
     """Keepalives are sent when there's been nothing else to send for a while"""
     peer, remote = peers.linked(config=Config(peers=PeerConfig(keepalive_interval=0.01)))
-    async with running(peer):
+    # FIXME: a bit of a hack here, we need better fixtures that give us already-running peers
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(peer.run)
         await remote.receive_exactly(Handshake.LENGTH)
         assert await remote.receive_exactly(4) == KeepAlive().encode()
+        peer.close(CloseReason.STOPPING)
 
 
 @pytest.mark.limits
