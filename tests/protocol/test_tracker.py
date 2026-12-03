@@ -1,7 +1,8 @@
+import gzip
 import struct
+from unittest.mock import MagicMock
 
 import anyio
-import httpx
 import pytest
 from anyio.abc import SocketAttribute
 
@@ -116,13 +117,47 @@ def test_url_bad(url):
 @pytest.mark.parametrize("status", [200, 204, 301, 404, 500])
 @pytest.mark.validation
 async def test_only_http_200_is_an_answer(status):
-    body = b"d8:intervali60e5:peers6:\x7f\x00\x00\x01\x1a\xe1e"
-    transport = httpx.MockTransport(lambda _: httpx.Response(status, content=body))
-    async with httpx.AsyncClient(transport=transport) as http:
-        url = "http://tracker.example/announce"
-        if status == 200:
-            response = await announce(url, REQUEST, config=Config(), http=http)
-            assert response == AnnounceResponse(60, [Addr.parse("127.0.0.1", 6881)])
-        else:
-            with pytest.raises(TrackerError):
-                await announce(url, REQUEST, config=Config(), http=http)
+    answer = MagicMock(status_code=status, headers={})
+    answer.aiter_raw.return_value.__aiter__.return_value = [
+        b"d8:intervali60e5:peers6:\x7f\x00\x00\x01\x1a\xe1e"
+    ]
+    http = MagicMock()
+    http.stream.return_value.__aenter__.return_value = answer
+    url = "http://tracker.example/announce"
+    if status == 200:
+        response = await announce(url, REQUEST, config=Config(), http=http)
+        assert response == AnnounceResponse(60, [Addr.parse("127.0.0.1", 6881)])
+    else:
+        with pytest.raises(TrackerError):
+            await announce(url, REQUEST, config=Config(), http=http)
+
+
+@pytest.mark.parametrize("gzipped", [False, True])
+@pytest.mark.limits
+async def test_http_answer_size(gzipped):
+    """An HTTP tracker's answer is limited in size, after unpacking it if it's gzipped"""
+    peers = bytes([127, 0, 0, 1, 0x1A, 0xE1]) * 100
+    body = b"d8:intervali60e5:peers600:" + peers + b"e"
+    answer = MagicMock(status_code=200, headers={"Content-Encoding": "gzip"} if gzipped else {})
+    answer.aiter_raw.return_value.__aiter__.return_value = [
+        gzip.compress(body) if gzipped else body
+    ]
+    http = MagicMock()
+    http.stream.return_value.__aenter__.return_value = answer
+    url = "http://tracker.example/announce"
+    config = Config(trackers=TrackerConfig(max_response_size=len(body)))
+    response = await announce(url, REQUEST, config=config, http=http)
+    assert response == AnnounceResponse(60, [Addr.parse("127.0.0.1", 6881)] * 100)
+    config = Config(trackers=TrackerConfig(max_response_size=len(body) - 1))
+    with pytest.raises(TrackerError):
+        await announce(url, REQUEST, config=config, http=http)
+
+
+@pytest.mark.limits
+async def test_http_unknown_encoding():
+    answer = MagicMock(status_code=200, headers={"Content-Encoding": "br"})
+    answer.aiter_raw.return_value.__aiter__.return_value = [b"d8:intervali60e5:peers0:e"]
+    http = MagicMock()
+    http.stream.return_value.__aenter__.return_value = answer
+    with pytest.raises(TrackerError):
+        await announce("http://tracker.example/announce", REQUEST, config=Config(), http=http)
