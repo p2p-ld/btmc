@@ -6,6 +6,7 @@ from torrent_models.types import FileItem
 
 from btmc.config import Config, TorrentConfig
 from btmc.exceptions import PieceMissing
+from btmc.protocol.events import Event
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.picker import PiecePicker, PieceState
 from btmc.types import Block
@@ -40,7 +41,7 @@ def test_padding_isnt_asked_for():
     a, b = FileItem(path=["a"], length=PIECE), FileItem(path=["b"], length=PIECE)
     picker = PiecePicker(torrent([a, FileItem.padfile(PIECE_LENGTH), b]).layout, Config())
     checking = []
-    picker.add_callback(PieceState.CHECKING, checking.extend)
+    picker.add_callback(Event.PIECES_ARRIVED, checking.extend)
     picker.want([1, 2])
     picked = [picker.pick(Bitfield.from_pieces(3, [1, 2])) for _ in range(4)]
     assert picked == [
@@ -75,7 +76,7 @@ def test_pieces_in_the_order_first_wanted(picker):
     Pieces are started in the order they're first wanted, and finished before starting another
     """
     wanted = []
-    picker.add_callback(PieceState.OPEN, wanted.append)
+    picker.add_callback(Event.PIECES_OPENED, wanted.append)
     picker.want([5, 6])
     picker.want([1, 5])
     picker.want([6])
@@ -109,7 +110,7 @@ def test_only_what_the_peer_has(picker):
 def test_pieces_we_have_arent_wanted():
     picker = PiecePicker(TEN_PIECES.layout, Config(), Bitfield.from_pieces(10, [5]))
     wanted = []
-    picker.add_callback(PieceState.OPEN, wanted.append)
+    picker.add_callback(Event.PIECES_OPENED, wanted.append)
     picker.want([5])
     assert wanted == []
     assert picker.piece_state(5) is PieceState.HAVE
@@ -153,51 +154,53 @@ def test_states(picker):
 
 def test_callbacks_hear_each_state_entered(picker):
     """Including a failed piece opening again"""
-    entered: list[tuple[PieceState, list[int]]] = []
-    for state in PieceState:
-        picker.add_callback(state, lambda pieces, state=state: entered.append((state, pieces)))
+    entered: list[tuple[Event, list[int]]] = []
+    picker.add_callback(Event.PIECES_OPENED, lambda p: entered.append((Event.PIECES_OPENED, p)))
+    picker.add_callback(Event.PIECES_STARTED, lambda p: entered.append((Event.PIECES_STARTED, p)))
+    picker.add_callback(Event.PIECES_ARRIVED, lambda p: entered.append((Event.PIECES_ARRIVED, p)))
+    picker.add_callback(Event.PIECES_HAD, lambda p: entered.append((Event.PIECES_HAD, p)))
     has = Bitfield.from_pieces(10, [5])
     picker.want([5])
     assert entered == [
-        (PieceState.OPEN, [5]),
+        (Event.PIECES_OPENED, [5]),
     ]
 
     while (block := picker.pick(has)) is not None:
         picker.received(block)
     assert entered == [
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
     ]
 
     picker.failed(5)
     assert entered == [
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
-        (PieceState.OPEN, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
+        (Event.PIECES_OPENED, [5]),
     ]
 
     while (block := picker.pick(has)) is not None:
         picker.received(block)
     assert entered == [
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
     ]
 
     picker.passed(5)
     assert entered == [
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
-        (PieceState.OPEN, [5]),
-        (PieceState.DOWNLOADING, [5]),
-        (PieceState.CHECKING, [5]),
-        (PieceState.HAVE, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
+        (Event.PIECES_OPENED, [5]),
+        (Event.PIECES_STARTED, [5]),
+        (Event.PIECES_ARRIVED, [5]),
+        (Event.PIECES_HAD, [5]),
     ]
 
 
@@ -237,7 +240,7 @@ async def test_found_on_disk(picker):
     A piece that's been started can't be found.
     """
     had = []
-    picker.add_callback(PieceState.HAVE, had.extend)
+    picker.add_callback(Event.PIECES_HAD, had.extend)
     async with anyio.create_task_group() as tg:
         tg.start_soon(picker.wait, [5])
         await anyio.wait_all_tasks_blocked()

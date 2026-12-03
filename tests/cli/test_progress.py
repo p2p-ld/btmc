@@ -5,7 +5,7 @@ import pytest
 from rich.console import Console
 
 from btmc.cli.progress import TorrentProgress, _BinarySpeedColumn
-from btmc.protocol.picker import PieceState
+from btmc.protocol.events import Event
 
 from ..fixtures import PIECE_LENGTH
 
@@ -19,7 +19,7 @@ async def test_progress(client, seeded):
     """
     console = Console(file=io.StringIO(), record=True, width=200)
     progress = TorrentProgress(console)
-    added_callbacks = list(client._callbacks["added"])
+    added_callbacks = list(client._callbacks[Event.ADDED])
     with progress:
         progress.attach(client)
         await client.fetch(seeded, [0, 1])
@@ -32,9 +32,9 @@ async def test_progress(client, seeded):
     assert f"{kib}.0/{kib}.0 KiB" in console.export_text()
     # detached, leaving the bar
     assert progress._progress.tasks == [task]
-    assert client._callbacks["added"] == added_callbacks
-    assert not seeded.swarm._callbacks["connected"]
-    assert seeded.picker._callbacks[PieceState.HAVE] == [seeded.swarm._had]
+    assert client._callbacks[Event.ADDED] == added_callbacks
+    assert not seeded.swarm._callbacks[Event.CONNECTED]
+    assert seeded.picker._callbacks[Event.PIECES_HAD] == [seeded.swarm._had]
 
 
 def test_speed_in_base_2_units():

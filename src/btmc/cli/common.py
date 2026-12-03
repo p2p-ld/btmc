@@ -11,7 +11,7 @@ from torrent_models import Torrent
 from btmc.config import Config
 from btmc.exceptions import TorrentError
 from btmc.protocol.client import Client
-from btmc.protocol.torrent import TorrentState
+from btmc.protocol.torrent import TorrentHandle
 from btmc.types import AnyAddr, parse_addr
 
 
@@ -74,7 +74,7 @@ def client_options(fn: Callable[..., Any]) -> Callable[..., Any]:
 @contextlib.asynccontextmanager
 async def running_client(
     torrent: Torrent[Any], dest: Path, peer: list[AnyAddr], listen: int | None, no_trackers: bool
-) -> AsyncGenerator[tuple[Client, TorrentState]]:
+) -> AsyncGenerator[tuple[Client, TorrentHandle]]:
     """A running client, with the torrent added, from :func:`.torrent_options`"""
     async with Client(config=client_config(listen)) as client:
         t = client.add(torrent, dest, known_peers=peer, trackers=[] if no_trackers else None)

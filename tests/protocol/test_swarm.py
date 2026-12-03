@@ -27,6 +27,7 @@ from btmc.config import (
     TorrentConfig,
     TrackerConfig,
 )
+from btmc.protocol.events import Event
 from btmc.protocol.messages import (
     AnnounceResponse,
     Bitfield,
@@ -43,7 +44,7 @@ from btmc.protocol.messages import (
 from btmc.protocol.peer import CloseReason
 from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
-from btmc.protocol.swarm import Swarm
+from btmc.protocol.swarm import Swarm, SwarmState
 from btmc.protocol.tracker import announce
 from btmc.types import Addr, AnyAddr, Block, DomainAddr
 
@@ -135,10 +136,10 @@ async def test_callbacks(torrent, make_swarm: MakeSwarm, connect: Connect):
     swarm = make_swarm(torrent)
     swarm.picker.want([5])
     connected: list[Peer] = []
-    swarm.add_callback("connected", connected.append)
+    swarm.add_callback(Event.CONNECTED, connected.append)
     async with running(swarm):
         peer, _ = await connect(swarm, 1)
-        swarm.remove_callback("connected", connected.append)
+        swarm.remove_callback(Event.CONNECTED, connected.append)
         await connect(swarm, 2)
     assert connected == [peer]
     with pytest.raises(ValueError):
@@ -156,7 +157,7 @@ async def test_disconnected_once_the_peer_is_gone(torrent, make_swarm: MakeSwarm
         in_swarm.append(peer.addr in swarm.peers)
         gone.set()
 
-    swarm.add_callback("disconnected", disconnected)
+    swarm.add_callback(Event.DISCONNECTED, disconnected)
     async with running(swarm):
         peer, remote = await connect(swarm, 1)
         await remote.aclose()
@@ -231,7 +232,7 @@ async def test_blocks_are_handed_on(torrent, make_swarm: MakeSwarm, connect: Con
     """Each block that arrives goes to the callbacks, with who sent it"""
     swarm = make_swarm(torrent)
     blocks: list[tuple[Block, bytes, Addr]] = []
-    swarm.add_callback("block", lambda *block: blocks.append(block))
+    swarm.add_callback(Event.BLOCK, lambda *block: blocks.append(block))
     swarm.picker.want([5])
     async with running(swarm):
         peer, remote = await connect(swarm, 1)
@@ -298,7 +299,7 @@ async def test_banned_peers(torrents, make_swarm: MakeSwarm, connect: Connect):
     swarms = [make_swarm(torrent, shared) for torrent in torrents.values()]
     swarms[0].picker.want([5])
     gone = anyio.Event()
-    swarms[0].add_callback("disconnected", lambda _: gone.set())
+    swarms[0].add_callback(Event.DISCONNECTED, lambda _: gone.set())
     async with running(swarms[0]):
         peer, _ = await connect(swarms[0], 1)
         for swarm in swarms:
@@ -318,7 +319,7 @@ async def test_malformed_messages_get_a_ban(torrent, make_swarm: MakeSwarm, conn
     swarm = make_swarm(torrent)
     swarm.picker.want([5])
     gone = anyio.Event()
-    swarm.add_callback("disconnected", lambda _: gone.set())
+    swarm.add_callback(Event.DISCONNECTED, lambda _: gone.set())
     async with running(swarm):
         peer, remote = await connect(swarm, 1)
         # a choke with a body
@@ -352,7 +353,7 @@ async def test_should_connect(torrent, make_swarm: MakeSwarm, connect: Connect, 
     new = Addr.parse("10.0.0.9", 1)
     swarm.picker.want([0])
     gone = anyio.Event()
-    swarm.add_callback("disconnected", lambda _: gone.set())
+    swarm.add_callback(Event.DISCONNECTED, lambda _: gone.set())
     assert not swarm._should_connect(new, incoming=incoming)
     async with running(swarm):
         assert swarm._should_connect(new, incoming=incoming)
@@ -675,7 +676,7 @@ async def test_a_failing_connection_closes_only_itself(
         await broken_remote.send(KeepAlive().encode())
         await anyio.wait_all_tasks_blocked()
         assert swarm.peers == {fine.addr: fine}
-        assert swarm._tg is not None
+        assert swarm.state is SwarmState.RUNNING
     assert broken.close_reason is CloseReason.UNHANDLED_ERROR
     assert not broken.penalize
 
@@ -719,7 +720,7 @@ async def test_a_failing_announce_doesnt_stop_the_others(
     async with running(swarm):
         started = {await tracker.next_event(peer_id) for _ in hashes}
         assert swarm.shared.tracker_ready_at(tracker.urls.http) > anyio.current_time()
-        assert swarm._tg is not None
+        assert swarm.state is SwarmState.RUNNING
     assert started == {(info_hash, "started") for info_hash in hashes}
 
 
@@ -760,4 +761,4 @@ async def test_a_failing_lookup_drops_only_that_name(
     swarm = make_swarm(torrent, known_peers=known)
     async with running(swarm):
         assert set(swarm._candidates) == {Addr.parse("10.0.0.1", 80)}
-        assert swarm._tg is not None
+        assert swarm.state is SwarmState.RUNNING

@@ -3,20 +3,25 @@
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Literal, Never
 
 import anyio
 from torrent_models.layout import FileLayout
 from torrent_models.types.v2 import BLOCK_SIZE
 
-from btmc.callbacks import CallbackMixin
 from btmc.config import Config
 from btmc.exceptions import PieceMissing
 from btmc.logging import init_logger
+from btmc.protocol.events import CallbackMixin, Event
 from btmc.protocol.messages import Bitfield
 from btmc.types import Block, BlockLength, BlockOffset, PieceIndex
 
 DEFAULT_PRIORITY = 1
+
+type PickerEvent = Literal[
+    Event.PIECES_OPENED, Event.PIECES_STARTED, Event.PIECES_ARRIVED, Event.PIECES_HAD
+]
+"""What callbacks can be added for, see :class:`.Event`"""
 
 
 class PieceState(Enum):
@@ -48,11 +53,11 @@ class _WantedPiece:
     received: set[BlockOffset] = field(default_factory=set)
 
 
-class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
+class PiecePicker(CallbackMixin[Never, PickerEvent]):
     """
     The state of every piece of a torrent.
 
-    Liaises between the TorrentState and Swarm to coordinate which pieces to download.
+    Liaises between the TorrentHandle and Swarm to coordinate which pieces to download.
     Operates only on pieces and blocks, does not do any I/O and stores no peer info.
 
     A piece that hasn't been requested is not represented (implicitly has `UNWANTED` state).
@@ -73,8 +78,9 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
 
     Padfiles at the end of a piece are all zeros, so they're never asked for (BEP 47).
 
-    Callbacks added with :meth:`.add_callback` for a state are called with the pieces
-    that just entered it. Pieces wanted together come in one call, in the order they were wanted.
+    Callbacks added with :meth:`.add_callback` are called with the pieces that just entered
+    a state, see :data:`.PickerEvent`. Pieces wanted together come in one call,
+    in the order they were wanted.
 
     Args:
         layout: the torrent's pieces and files
@@ -84,7 +90,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
 
     def __init__(self, layout: FileLayout[Any], config: Config, have: Bitfield | None = None):
         self._log = init_logger("protocol.picker", config)
-        super().__init__(PieceState)
+        super().__init__(PickerEvent)
         self.n_pieces = layout.n_pieces
         self._layout = layout
         self._max_checking = config.torrents.max_pieces_checking
@@ -129,7 +135,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
                 new.append(index)
         if new:
             self._has_wanted.set()
-            self._call(PieceState.OPEN, new)
+            self._call(Event.PIECES_OPENED, new)
 
     async def wait_for_wanted(self) -> None:
         """Return once anything is wanted, right away if something is already"""
@@ -177,7 +183,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
         self.have.add(index)
         if (event := self._done.pop(index, None)) is not None:
             event.set()
-        self._call(PieceState.HAVE, [index])
+        self._call(Event.PIECES_HAD, [index])
 
     def found(self, pieces: list[PieceIndex]) -> None:
         """
@@ -197,12 +203,12 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
         if had_wanted and not self._wanted:
             self._has_wanted = anyio.Event()
         if new:
-            self._call(PieceState.HAVE, new)
+            self._call(Event.PIECES_HAD, new)
 
     def failed(self, index: PieceIndex) -> None:
         """A piece failed its hash check, so fetch it again"""
         self._checking(index).state = PieceState.OPEN
-        self._call(PieceState.OPEN, [index])
+        self._call(Event.PIECES_OPENED, [index])
 
     def _checking(self, index: PieceIndex) -> _WantedPiece:
         piece = self._wanted.get(index)
@@ -248,8 +254,12 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
         piece.blocks = {b: min(BLOCK_SIZE, size - b) for b in range(0, size, BLOCK_SIZE)}
         piece.unrequested = dict.fromkeys(piece.blocks)
         piece.received = set()
-        piece.state = PieceState.DOWNLOADING if piece.blocks else PieceState.CHECKING
-        self._call(piece.state, [index])
+        if piece.blocks:
+            piece.state = PieceState.DOWNLOADING
+            self._call(Event.PIECES_STARTED, [index])
+        else:
+            piece.state = PieceState.CHECKING
+            self._call(Event.PIECES_ARRIVED, [index])
         return bool(piece.blocks)
 
     @staticmethod
@@ -275,7 +285,7 @@ class PiecePicker(CallbackMixin[PieceState, [list[PieceIndex]]]):
         piece.unrequested.pop(block.begin, None)
         if len(piece.received) == len(piece.blocks):
             piece.state = PieceState.CHECKING
-            self._call(PieceState.CHECKING, [block.piece])
+            self._call(Event.PIECES_ARRIVED, [block.piece])
         return True
 
     def release_blocks(self, blocks: Iterable[Block]) -> None:
