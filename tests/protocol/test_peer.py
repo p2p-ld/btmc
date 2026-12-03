@@ -194,6 +194,21 @@ async def test_unknown_messages_are_skipped(peer, remote):
     assert received == [Unchoke()]
 
 
+@pytest.mark.parametrize(
+    "config", [{"peers": PeerConfig(max_unknown_message_size=10)}], indirect=True
+)
+@incoming
+@pytest.mark.limits
+async def test_long_unknown_message(peer, remote):
+    """An unknown message too long to skip closes the peer before its body is read"""
+    await remote.send(Unknown(20, bytes(10)).encode())
+    await anyio.wait_all_tasks_blocked()
+    assert not peer.closed
+    await remote.send((2**30).to_bytes(4) + bytes([20]))
+    await peer.wait_state(PeerState.STOPPED)
+    assert peer.close_reason is CloseReason.PROTOCOL_ERROR
+
+
 @incoming
 async def test_incoming(peer, remote):
     """A peer that connected to us has sent its handshake already, so messages come next"""

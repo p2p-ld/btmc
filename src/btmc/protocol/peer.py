@@ -52,6 +52,7 @@ class CloseReason(StrEnum):
     PROTOCOL_ERROR = "broke the protocol"
     MALFORMED_MESSAGE = "sent a malformed message"
     NO_HANDSHAKE = "no handshake"
+    DUPLICATE = "already connected to the same peer"
     REQUESTS_TIMED_OUT = "requests timed out"
     IDLE = "idle"
     BANNED = "banned"
@@ -112,7 +113,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
     and :meth:`.close` ends the connection, from anywhere.
     Callbacks added for a :class:`.PeerState` are called with the peer as it enters it.
     A message whose length is wrong for its kind closes the connection before its body is read.
-    Messages of extensions we don't speak are skipped, as if they never came.
+    Messages of extensions we don't speak are skipped, as if they never came,
+    unless they're longer than :attr:`.PeerConfig.max_unknown_message_size`.
 
     It keeps track of the handshake, whether the peer is choking us, whether we told it
     we're interested, which pieces it has, and which of our requests it hasn't answered.
@@ -272,7 +274,9 @@ class Peer(Stateful[PeerState, PeerEvent]):
                             f"message {message_id} has invalid length of {length} bytes"
                         )
                     if message_id not in PeerMessageId:
-                        # an extension we don't speak: skipped without holding it, however long
+                        # an extension we don't speak: skipped without holding it
+                        if length - 1 > self.config.peers.max_unknown_message_size:
+                            raise PeerError(f"message {message_id} is too long to skip")
                         left = length - 1
                         while left:
                             left -= len(await connection.receive(min(left, BLOCK_SIZE)))

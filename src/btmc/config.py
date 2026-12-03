@@ -203,6 +203,11 @@ class PeerConfig:
     keepalive_interval: float = 60
     pipeline_depth: int = 32
     """Requests in flight per peer, in 16 KiB blocks"""
+    max_unknown_message_size: int = 1024 * 1024
+    """
+    The longest message of an extension we don't speak that we skip, in bytes.
+    A longer one closes the connection, like libtorrent's limit on every message.
+    """
     connections: Connections = dataclasses.field(default_factory=Connections)
     max_handshaking: int = 20
     """

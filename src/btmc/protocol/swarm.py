@@ -361,6 +361,13 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
             self._fill(other)
 
     def _peer_connected(self, peer: Peer) -> None:
+        # one connection per peer id, keeping the older one, like libtorrent
+        if any(
+            other is not peer and not other.closed and other.remote_peer_id == peer.remote_peer_id
+            for other in self.peers.values()
+        ):
+            peer.close(CloseReason.DUPLICATE)
+            return
         self._call(Event.CONNECTED, peer)
 
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
