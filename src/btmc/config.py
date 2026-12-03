@@ -247,6 +247,8 @@ class TrackerConfig:
     """Peers to ask trackers for"""
     max_response_size: int = 1024 * 1024
     """The most bytes an HTTP tracker's answer can be, unpacked if it's compressed"""
+    max_redirects: int = 3
+    """Redirects to follow for one HTTP announce, checking each new url like the first"""
     announces: Announces = dataclasses.field(default_factory=Announces)
 
     def __post_init__(self) -> None:

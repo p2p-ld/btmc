@@ -10,7 +10,7 @@ import anyio
 import httpx
 from anyio.abc import ConnectedUDPSocket, SocketAttribute
 
-from btmc.config import Config
+from btmc.config import Config, TrackerConfig
 from btmc.exceptions import TrackerError, TrackerRefused
 from btmc.protocol.messages import (
     AnnounceRequest,
@@ -72,29 +72,38 @@ async def announce(
         with anyio.fail_after(config.trackers.announce_timeout):
             if url.startswith("udp://"):
                 return await _udp_announce(url, request)
-            return await _http_announce(url, request, http, config.trackers.max_response_size)
+            return await _http_announce(url, request, http, config.trackers)
     except (httpx.HTTPError, OSError) as e:
         raise TrackerError(f"announce to {url} failed: {e!r}") from e
 
 
 async def _http_announce(
-    url: str, request: AnnounceRequest, http: httpx.AsyncClient | None, max_response: int
+    url: str, request: AnnounceRequest, http: httpx.AsyncClient | None, config: TrackerConfig
 ) -> AnnounceResponse:
     sep = "&" if "?" in url else "?"
+    max_response = config.max_response_size
     async with contextlib.AsyncExitStack() as stack:
         if http is None:
             http = await stack.enter_async_context(httpx.AsyncClient())
         # the whole announce has one timeout, in announce.
         # httpx would unpack any encoding whole, so we only take gzip, and unpack it ourselves
         # in order to avoid getting zip bombed by trackers
-        response = await stack.enter_async_context(
-            http.stream(
-                "GET",
-                f"{url}{sep}{request.to_http()}",
-                headers={"Accept-Encoding": "gzip"},
-                timeout=None,
-            )
+        sending = http.build_request(
+            "GET",
+            f"{url}{sep}{request.to_http()}",
+            headers={"Accept-Encoding": "gzip"},
+            timeout=None,
         )
+        # httpx also decodes a redirect's whole body when it follows one
+        for _ in range(config.max_redirects + 1):
+            response = await http.send(sending, stream=True, follow_redirects=False)
+            stack.push_async_callback(response.aclose)
+            if response.next_request is None:
+                break
+            sending = response.next_request
+            check_url(str(sending.url))
+        else:
+            raise TrackerError(f"tracker redirected more than {config.max_redirects} times")
         # like libtorrent, nothing but a 200 counts as an answer
         if response.status_code != 200:
             raise TrackerError(f"tracker answered with HTTP {response.status_code}")
