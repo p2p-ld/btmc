@@ -63,13 +63,16 @@ class CloseReason(StrEnum):
     """The connection stopped running without saying why, from an error nothing handled"""
 
     @property
-    def penalize(self) -> bool:
-        """Whether it's the peer's fault, so we wait longer before retrying it"""
-        return self not in (
-            CloseReason.NEEDED_ELSEWHERE,
-            CloseReason.OUT_OF_RESOURCES,
-            CloseReason.STOPPING,
-            CloseReason.UNHANDLED_ERROR,
+    def failed(self) -> bool:
+        """
+        Whether the connection failed in a way that counts against the peer,
+        see :attr:`.SwarmConfig.max_failures`: we couldn't connect, or it broke the protocol.
+        Like libtorrent, timeouts and lost connections don't count.
+        """
+        return self in (
+            CloseReason.CONNECT_FAILED,
+            CloseReason.PROTOCOL_ERROR,
+            CloseReason.MALFORMED_MESSAGE,
         )
 
     @property
@@ -197,11 +200,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
     @property
     def closed(self) -> bool:
         return self.close_reason is not None
-
-    @property
-    def penalize(self) -> bool:
-        """Whether the connection ending counts against the peer when retrying it"""
-        return self.close_reason is not None and self.close_reason.penalize
 
     # ---- the connection ----
 

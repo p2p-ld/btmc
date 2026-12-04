@@ -184,19 +184,28 @@ class TorrentConfig:
 
 @dataclass
 class SwarmConfig:
-    """Settings for how each torrent's :class:`.Swarm` picks peers to connect to"""
+    """
+    Settings for each torrent's :class:`.Swarm`, and how its :class:`.PeerPicker`
+    picks peers to connect to
+    """
 
     connect_interval: float = 5
     """How often to look for peers to connect to, when nothing else prompts it"""
     retry: float = 30
-    """How long to wait before reconnecting to a peer that sent us data and then disconnected"""
+    """How long to wait before connecting to a peer again, after a connection that didn't fail"""
     backoff: float = 30
-    """How long to wait before retrying a peer that failed, doubled for each failure in a row"""
+    """
+    How long to wait before retrying a peer whose connection failed, doubled for each failure
+    in a row, see :attr:`.CloseReason.failed`
+    """
     max_failures: int = 3
-    """Failures in a row before giving up on a peer"""
+    """Failures in a row before giving up on a peer for good"""
     max_candidates: int = 3000
     """
-    Candidate peers each swarm keeps to connect to, like libtorrent's ``max_peerlist_size``.
+    Peers each torrent knows of to connect to, like libtorrent's ``max_peerlist_size``.
+    This includes connected as well as yet-to-be-connected peers,
+    because it is used for ranked peer cycling,
+    so must be larger than the maximum number of peers per torrent.
     """
 
 
@@ -323,6 +332,7 @@ class Config:
                 assert isinstance(field.type, type)
                 setattr(self, field.name, field.type(**value))
         self._clamp_connections()
+        self._clamp_candidates()
 
     @property
     def total_file_descriptors(self) -> int | None:
@@ -356,6 +366,22 @@ class Config:
             )
             connections = dataclasses.replace(self.peers.connections, client=most)
             self.peers = dataclasses.replace(self.peers, connections=connections)
+
+    def _clamp_candidates(self) -> None:
+        """
+        Ensure that :attr:`.SwarmConfig.max_candidates` is more than a torrent's connections,
+        which it counts too, so there's room for peers to connect to next.
+        If it isn't, raise it to one more.
+        """
+        torrent = self.peers.connections.torrent
+        if torrent is not None and self.swarm.max_candidates <= torrent:
+            warnings.warn(
+                f"swarm.max_candidates is {self.swarm.max_candidates}, "
+                f"but it counts connected peers too, and connections.torrent is {torrent}, "
+                f"so it has been raised to {torrent + 1}",
+                stacklevel=4,
+            )
+            self.swarm = dataclasses.replace(self.swarm, max_candidates=torrent + 1)
 
     @classmethod
     def from_toml(cls, path: Path | str | None = None, **settings: Any) -> Self:
