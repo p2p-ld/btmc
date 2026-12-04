@@ -27,6 +27,7 @@ from btmc.types import Addr, Block, PieceIndex
 if TYPE_CHECKING:
     from btmc.protocol.messages import PeerMessage
     from btmc.protocol.peer import Peer
+    from btmc.protocol.peer_picker import PeerSource
     from btmc.protocol.torrent import TorrentHandle
 
 
@@ -43,8 +44,15 @@ class Event(StrEnum):
     """A block we asked for arrived. Called with the block, its data, and who sent it."""
     CONNECTED = auto()
     """A peer's connection was made, see :attr:`.PeerState.CONNECTED`. Called with the peer."""
+    CONNECT_FAILED = auto()
+    """A connection to a peer ended before it was made. Called with the peer."""
     DISCONNECTED = auto()
     """A peer that was connected has gone. Called with the peer."""
+    PEERS_FOUND = auto()
+    """
+    Peers were found, like by a tracker. Called with their addresses, the info hash
+    of the swarm they're in, and the :class:`.PeerSource` they came from.
+    """
     ADDED = auto()
     """A torrent was added. Called with the torrent."""
     REMOVED = auto()
@@ -73,6 +81,7 @@ class Event(StrEnum):
 type AddrCallback = Callable[[Addr], None]
 type BlockCallback = Callable[[Block, bytes, Addr], None]
 type PeerCallback = Callable[["Peer"], None]
+type PeersFoundCallback = Callable[[list[Addr], bytes, "PeerSource"], None]
 type TorrentCallback = Callable[["TorrentHandle"], None]
 type MessageCallback = Callable[["Peer", "PeerMessage"], None]
 type ReleasedCallback = Callable[["Peer", list[Block]], None]
@@ -136,9 +145,21 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
     ) -> None: ...
     @overload
     def add_callback(
+        self: CallbackMixin[Any, Literal[Event.CONNECT_FAILED]],
+        event: Literal[Event.CONNECT_FAILED],
+        callback: PeerCallback,
+    ) -> None: ...
+    @overload
+    def add_callback(
         self: CallbackMixin[Any, Literal[Event.DISCONNECTED]],
         event: Literal[Event.DISCONNECTED],
         callback: PeerCallback,
+    ) -> None: ...
+    @overload
+    def add_callback(
+        self: CallbackMixin[Any, Literal[Event.PEERS_FOUND]],
+        event: Literal[Event.PEERS_FOUND],
+        callback: PeersFoundCallback,
     ) -> None: ...
     @overload
     def add_callback(
@@ -224,9 +245,25 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
     ) -> None: ...
     @overload
     def _call(
+        self: CallbackMixin[Any, Literal[Event.CONNECT_FAILED]],
+        event: Literal[Event.CONNECT_FAILED],
+        peer: Peer,
+        /,
+    ) -> None: ...
+    @overload
+    def _call(
         self: CallbackMixin[Any, Literal[Event.DISCONNECTED]],
         event: Literal[Event.DISCONNECTED],
         peer: Peer,
+        /,
+    ) -> None: ...
+    @overload
+    def _call(
+        self: CallbackMixin[Any, Literal[Event.PEERS_FOUND]],
+        event: Literal[Event.PEERS_FOUND],
+        addrs: list[Addr],
+        info_hash: bytes,
+        source: PeerSource,
         /,
     ) -> None: ...
     @overload
