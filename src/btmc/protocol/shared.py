@@ -40,8 +40,7 @@ class _TrackerBackoff:
 class Shared(CallbackMixin[Never, SharedEvent]):
     """
     What a client's torrents share, and the only way they share anything:
-    who we are, limits on connections, announces and hashing, banned and blocked peers,
-    and trackers that aren't answering.
+    who we are, and all our limiters.
 
     Args:
         config: settings
@@ -66,6 +65,8 @@ class Shared(CallbackMixin[Never, SharedEvent]):
         """Peer connections across all torrents, once their handshake is read"""
         self.handshaking = anyio.CapacityLimiter(config.peers.max_handshaking)
         """Incoming connections waiting for their handshake, across all torrents"""
+        self.lookups = anyio.CapacityLimiter(config.peers.max_lookups)
+        """Peers given as host names being looked up, across all torrents"""
         announces = config.trackers.announces.client
         self.announces = anyio.CapacityLimiter(math.inf if announces is None else announces)
         """Announces in progress across all torrents"""

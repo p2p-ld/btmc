@@ -185,7 +185,8 @@ async def test_http_answer_size(gzipped, names):
     url = "http://tracker.example/announce"
     config = Config(trackers=TrackerConfig(max_response_size=len(body)))
     response = await announce(url, REQUEST, config=config, http=http)
-    assert response == AnnounceResponse(60, [Addr.parse("127.0.0.1", 6881)] * 100)
+    # and only as many peers as we asked for are read from it
+    assert response == AnnounceResponse(60, [Addr.parse("127.0.0.1", 6881)] * REQUEST.numwant)
     config = Config(trackers=TrackerConfig(max_response_size=len(body) - 1))
     with pytest.raises(TrackerError):
         await announce(url, REQUEST, config=config, http=http)
