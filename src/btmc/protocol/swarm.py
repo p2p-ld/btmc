@@ -206,14 +206,20 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def add_candidate(self, addr: Addr, info_hash: bytes) -> None:
         """
         A peer we could connect to, in the swarm for an info hash,
-        unless it's banned, blocked, or at a privileged port we refuse
+        unless it's banned, blocked, at a privileged port we refuse,
+        or new while there are :attr:`.SwarmConfig.max_candidates` already
         """
         client = self.config.client
         if (
             self.shared.is_banned(addr)
             or self.shared.is_blocked(addr)
             or (client.refuse_privileged_ports and addr.port in client.privileged_ports)
+            or (
+                addr not in self._candidates
+                and len(self._candidates) >= self.config.swarm.max_candidates
+            )
         ):
+            self._log.debug("At max candidates, dropping peer %s", addr)
             return
         candidate = self._candidates.setdefault(addr, _Candidate(info_hashes=[]))
         if info_hash not in candidate.info_hashes:
@@ -223,9 +229,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     async def _resolve_candidate(self, name: DomainAddr, info_hashes: Sequence[bytes]) -> None:
         """Look up a peer given by host name, and add the address it points to as a candidate"""
         try:
-            with anyio.fail_after(self.config.peers.connect_timeout):
+            async with self.shared.lookups:
                 addr = await name.resolve()
-        # including the TimeoutError from fail_after
         except OSError as e:
             self._log.debug("couldn't look up %s: %r", name, e)
             return

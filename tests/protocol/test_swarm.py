@@ -18,6 +18,7 @@ from btmc.config import (
     ClientConfig,
     Connections,
     PeerConfig,
+    SwarmConfig,
     TorrentConfig,
     TrackerConfig,
 )
@@ -338,6 +339,38 @@ async def test_ready_candidates(swarm):
     assert failed - before < 1
     assert swarm._ready_candidates(failed + backoff - 1) == []
     assert swarm._ready_candidates(failed + backoff) == [(addr, v1)]
+
+
+@pytest.mark.parametrize("config", [{"swarm": SwarmConfig(max_candidates=2)}], indirect=True)
+@pytest.mark.limits
+async def test_candidates_are_limited(new_swarm):
+    """While there are max_candidates, new peers are left out"""
+    addrs = [Addr.parse(f"10.0.0.{i}", 80) for i in range(1, 4)]
+    for addr in addrs:
+        new_swarm.add_candidate(addr, new_swarm.info_hashes[0])
+    assert list(new_swarm._candidates) == addrs[:2]
+
+
+@pytest.mark.parametrize("names", [{"peer.example": "10.0.0.1"}], indirect=True)
+@pytest.mark.parametrize("config", [{"peers": PeerConfig(max_lookups=1)}], indirect=True)
+@pytest.mark.limits
+async def test_lookups_are_limited(names, new_swarm):
+    """
+    Host names are looked up only while there's room in the client's limit on lookups,
+    and the announce waits for its lookups
+    """
+    response = AsyncMock(return_value=AnnounceResponse(60, [DomainAddr("peer.example", 80)]))
+    with patch("btmc.protocol.swarm.announce", response):
+        async with anyio.create_task_group() as tg, new_swarm.shared.lookups:
+            tg.start_soon(
+                new_swarm._announce, "http://tracker.example/announce", new_swarm.info_hashes[0]
+            )
+            await anyio.wait_all_tasks_blocked()
+            # we are holding the limiter, so we should not have added a candidate
+            assert new_swarm.shared.lookups.statistics().tasks_waiting == 1
+            assert not new_swarm._candidates
+    # after releasing the limiter, we should have added the candidate
+    assert set(new_swarm._candidates) == {Addr.parse("10.0.0.1", 80)}
 
 
 @pytest.mark.limits

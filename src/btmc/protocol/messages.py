@@ -445,7 +445,7 @@ class Connected(TrackerMessage):
     action = TrackerAction.CONNECT
 
     @classmethod
-    def from_udp(cls, body: bytes, ipv6: bool) -> Self:
+    def from_udp(cls, body: bytes, ipv6: bool, max_peers: int) -> Self:
         (connection_id,) = struct.unpack(">Q", body[:8])
         return cls(connection_id)
 
@@ -530,7 +530,7 @@ class AnnounceResponse(TrackerMessage):
     action = TrackerAction.ANNOUNCE
 
     @classmethod
-    def from_http(cls, value: dict[bytes, Any]) -> Self:
+    def from_http(cls, value: dict[bytes, Any], max_peers: int) -> Self:
         """See :func:`.decode_http`. The interval can be any number, for the caller to clamp."""
         match value.get(b"interval"):
             case None:
@@ -539,14 +539,14 @@ class AnnounceResponse(TrackerMessage):
                 pass
             case _:
                 raise TrackerError("tracker's interval isn't a number")
-        return cls(interval, _http_peers(value))
+        return cls(interval, _http_peers(value, max_peers))
 
     @classmethod
-    def from_udp(cls, body: bytes, ipv6: bool) -> Self:
+    def from_udp(cls, body: bytes, ipv6: bool, max_peers: int) -> Self:
         """UDP trackers send IPv6 peers when we announced over IPv6"""
         # leechers and seeders, which we don't use, come after the interval
         interval, _, _ = struct.unpack(">III", body[:12])
-        return cls(interval, _decode_peers(body[12:], 18 if ipv6 else 6))
+        return cls(interval, _decode_peers(body[12:], 18 if ipv6 else 6, max_peers))
 
 
 @dataclass(frozen=True)
@@ -565,17 +565,19 @@ class TrackerFailure(TrackerMessage):
         raise TrackerError("tracker's failure reason isn't a string")
 
     @classmethod
-    def from_udp(cls, body: bytes, ipv6: bool) -> Self:
+    def from_udp(cls, body: bytes, ipv6: bool, max_peers: int) -> Self:
         return cls(body.decode(errors="replace"))
 
 
-def decode_udp(data: bytes, ipv6: bool) -> tuple[int, UDPResponse]:
+def decode_udp(data: bytes, ipv6: bool, max_peers: int) -> tuple[int, UDPResponse]:
     """
     A response from a UDP tracker, and its transaction id.
 
     Args:
         data: the packet
         ipv6: whether we sent the request over IPv6, which decides what kind of peers it has
+        max_peers: the most peers to read from an announce response, like the number we asked
+            for. The rest are left out without being read.
     """
     if len(data) < 8:
         raise TrackerError("UDP tracker response is too short")
@@ -584,7 +586,7 @@ def decode_udp(data: bytes, ipv6: bool) -> tuple[int, UDPResponse]:
         raise TrackerError(f"unknown UDP tracker response action {action}")
     kind = _UDP_RESPONSES[action]
     try:
-        return transaction_id, kind.from_udp(data[8:], ipv6)
+        return transaction_id, kind.from_udp(data[8:], ipv6, max_peers)
     except struct.error as e:
         raise TrackerError(f"malformed {kind.__name__} from UDP tracker") from e
 
@@ -596,10 +598,12 @@ _UDP_RESPONSES: dict[int, type[UDPResponse]] = {
 }
 
 
-def decode_http(data: bytes) -> HTTPResponse:
+def decode_http(data: bytes, max_peers: int) -> HTTPResponse:
     """
     A response from an HTTP tracker. Raises TrackerError if it isn't a dict,
-    or its failure reason or interval is the wrong type. Peers that can't be read are left out.
+    or its failure reason or interval is the wrong type. Peers that can't be read are left out,
+    and so are the ones after the first ``max_peers``, like the number we asked for,
+    without being read.
     """
     try:
         value = bencode_rs.bdecode_relax(data, max_depth=MAX_BENCODE_DEPTH)
@@ -609,13 +613,16 @@ def decode_http(data: bytes) -> HTTPResponse:
         raise TrackerError("tracker response isn't a dict")
     if b"failure reason" in value:
         return TrackerFailure.from_http(value)
-    return AnnounceResponse.from_http(value)
+    return AnnounceResponse.from_http(value, max_peers)
 
 
-def _decode_peers(data: bytes, size: int) -> list[Addr]:
-    """Compact peers: 4 or 16 bytes of IP and 2 of port per peer. Port 0 isn't an address."""
+def _decode_peers(data: bytes, size: int, max_peers: int) -> list[Addr]:
+    """
+    The first ``max_peers`` compact peers: 4 or 16 bytes of IP and 2 of port per peer.
+    Port 0 isn't an address.
+    """
     peers = []
-    for i in range(0, len(data) - len(data) % size, size):
+    for i in range(0, min(len(data) - len(data) % size, max_peers * size), size):
         ip = ipaddress.ip_address(data[i : i + size - 2])
         port = int.from_bytes(data[i + size - 2 : i + size])
         if port:
@@ -623,7 +630,7 @@ def _decode_peers(data: bytes, size: int) -> list[Addr]:
     return peers
 
 
-def _http_peers(value: dict[bytes, Any]) -> list[AnyAddr]:
+def _http_peers(value: dict[bytes, Any], max_peers: int) -> list[AnyAddr]:
     """
     The peers in an HTTP tracker's response: in ``peers``, compact IPv4 or the list of dicts
     sent by trackers that ignore ``compact=1``, and in ``peers6``, compact IPv6 (BEP 7).
@@ -632,12 +639,12 @@ def _http_peers(value: dict[bytes, Any]) -> list[AnyAddr]:
     peers: list[AnyAddr] = []
     match value.get(b"peers"):
         case bytes(compact):
-            peers += _decode_peers(compact, 6)
+            peers += _decode_peers(compact, 6, max_peers)
         case list(dicts):
-            peers += _dict_peers(dicts)
+            peers += _dict_peers(dicts[:max_peers])
     match value.get(b"peers6"):
         case bytes(compact6):
-            peers += _decode_peers(compact6, 18)
+            peers += _decode_peers(compact6, 18, max_peers - len(peers))
     return peers
 
 

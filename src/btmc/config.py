@@ -194,6 +194,10 @@ class SwarmConfig:
     """How long to wait before retrying a peer that failed, doubled for each failure in a row"""
     max_failures: int = 3
     """Failures in a row before giving up on a peer"""
+    max_candidates: int = 3000
+    """
+    Candidate peers each swarm keeps to connect to, like libtorrent's ``max_peerlist_size``.
+    """
 
 
 @dataclass
@@ -217,6 +221,10 @@ class PeerConfig:
     A longer one closes the connection, like libtorrent's limit on every message.
     """
     connections: Connections = dataclasses.field(default_factory=Connections)
+    max_lookups: int = 4
+    """
+    Peers given as host names being looked up at once, across all torrents.
+    """
     max_handshaking: int = 20
     """
     Incoming connections waiting for their handshake, across all torrents.

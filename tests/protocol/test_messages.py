@@ -145,19 +145,21 @@ def test_bitfield_for_pieces():
 
 
 @pytest.mark.parametrize(
-    "data,size,expected",
+    "data,size,max_peers,expected",
     [
-        (bytes([127, 0, 0, 1, 0x1A, 0xE1]), 6, [Addr.parse("127.0.0.1", 6881)]),
+        (bytes([127, 0, 0, 1, 0x1A, 0xE1]), 6, 50, [Addr.parse("127.0.0.1", 6881)]),
         # a trailing partial peer is dropped
-        (bytes([10, 0, 0, 1, 0, 80, 10, 0]), 6, [Addr.parse("10.0.0.1", 80)]),
+        (bytes([10, 0, 0, 1, 0, 80, 10, 0]), 6, 50, [Addr.parse("10.0.0.1", 80)]),
         # port 0 is dropped
-        (bytes([10, 0, 0, 1, 0, 0]), 6, []),
-        (bytes(15) + bytes([1, 0x1A, 0xE1]), 18, [Addr.parse("::1", 6881)]),
+        (bytes([10, 0, 0, 1, 0, 0]), 6, 50, []),
+        (bytes(15) + bytes([1, 0x1A, 0xE1]), 18, 50, [Addr.parse("::1", 6881)]),
+        # peers after the first max_peers are left out
+        (bytes([10, 0, 0, 1, 0, 80, 10, 0, 0, 2, 0, 80]), 6, 1, [Addr.parse("10.0.0.1", 80)]),
     ],
 )
 @pytest.mark.validation
-def test_decode_peers(data, size, expected):
-    assert _decode_peers(data, size) == expected
+def test_decode_peers(data, size, max_peers, expected):
+    assert _decode_peers(data, size, max_peers) == expected
 
 
 REQUEST = AnnounceRequest(
@@ -247,7 +249,19 @@ def test_udp_requests():
     ],
 )
 def test_udp_responses(data, ipv6, expected):
-    assert decode_udp(data, ipv6) == expected
+    assert decode_udp(data, ipv6, max_peers=50) == expected
+
+
+@pytest.mark.limits
+def test_udp_response_max_peers():
+    """Peers after the first max_peers are left out"""
+    data = bytes.fromhex("0000000100000009000007080000000300000004") + bytes(
+        [10, 0, 0, 1, 0, 80, 10, 0, 0, 2, 0, 80]
+    )
+    assert decode_udp(data, ipv6=False, max_peers=1) == (
+        9,
+        AnnounceResponse(interval=1800, peers=[Addr.parse("10.0.0.1", 80)]),
+    )
 
 
 @pytest.mark.parametrize(
@@ -266,7 +280,7 @@ def test_udp_responses(data, ipv6, expected):
 @pytest.mark.validation
 def test_udp_responses_bad(data):
     with pytest.raises(TrackerError):
-        decode_udp(data, ipv6=False)
+        decode_udp(data, ipv6=False, max_peers=50)
 
 
 @pytest.mark.parametrize(
@@ -330,7 +344,34 @@ def test_udp_responses_bad(data):
 )
 @pytest.mark.validation
 def test_http_responses(body, expected):
-    assert decode_http(body) == expected
+    assert decode_http(body, max_peers=50) == expected
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            b"d5:peers12:\x0a\x00\x00\x01\x00\x50\x0a\x00\x00\x02\x00\x50"
+            + b"6:peers618:"
+            + bytes(15)
+            + b"\x01\x1a\xe1e",
+            [Addr.parse("10.0.0.1", 80), Addr.parse("10.0.0.2", 80)],
+        ),
+        (
+            b"d5:peers6:\x0a\x00\x00\x01\x00\x506:peers618:" + bytes(15) + b"\x01\x1a\xe1e",
+            [Addr.parse("10.0.0.1", 80), Addr.parse("::1", 6881)],
+        ),
+        # entries that aren't peers count too, so a long list is never read through
+        (
+            b"d5:peersli1ed2:ip8:10.0.0.14:porti80eed2:ip8:10.0.0.24:porti80eeee",
+            [Addr.parse("10.0.0.1", 80)],
+        ),
+    ],
+)
+@pytest.mark.limits
+def test_http_response_max_peers(body, expected):
+    """Peers after the first max_peers, across peers and peers6, are left out"""
+    assert decode_http(body, max_peers=2).peers == expected
 
 
 @pytest.mark.parametrize(
@@ -351,7 +392,7 @@ def test_http_responses(body, expected):
 @pytest.mark.validation
 def test_malformed_http_response(body):
     with pytest.raises(TrackerError):
-        decode_http(body)
+        decode_http(body, max_peers=50)
 
 
 @pytest.mark.parametrize(

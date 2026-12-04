@@ -122,7 +122,7 @@ async def _http_announce(
             # anything after the end of the gzip stream would pile up unread
             if unzip is not None and unzip.eof:
                 break
-    match decode_http(bytes(body)):
+    match decode_http(bytes(body), request.numwant):
         case TrackerFailure(reason=reason):
             raise TrackerRefused(reason)
         case AnnounceResponse() as announced:
@@ -140,10 +140,14 @@ async def _udp_announce(
         ipv6 = sock.extra(SocketAttribute.family) == socket.AF_INET6
         txid = secrets.randbits(32)
         connect = Connect().to_udp(txid)
-        connected = await _udp_call(sock, txid, connect, Connected, ipv6, max_ignored)
+        connected = await _udp_call(
+            sock, txid, connect, Connected, ipv6, max_ignored, request.numwant
+        )
         txid = secrets.randbits(32)
         packet = request.to_udp(connected.connection_id, txid)
-        return await _udp_call(sock, txid, packet, AnnounceResponse, ipv6, max_ignored)
+        return await _udp_call(
+            sock, txid, packet, AnnounceResponse, ipv6, max_ignored, request.numwant
+        )
 
 
 async def _udp_call[R: UDPResponse](
@@ -153,17 +157,19 @@ async def _udp_call[R: UDPResponse](
     expect: type[R],
     ipv6: bool,
     max_ignored: int,
+    max_peers: int,
 ) -> R:
     """
     Send a request once, and wait for its answer.
-    Process up to `max_ignored` packets, so a malicious tracker doesn't burn CPU.
+    Process up to `max_ignored` packets, so a malicious tracker doesn't burn CPU,
+    reading at most `max_peers` peers from each.
     FIXME: Waits forever if no answer comes, so it must be called under a timeout,
     like the one around the whole announce in :func:`.announce`.
     """
     await sock.send(packet)
     for _ in range(max_ignored + 1):
         try:
-            answered, response = decode_udp(await sock.receive(), ipv6)
+            answered, response = decode_udp(await sock.receive(), ipv6, max_peers)
         except TrackerError:
             continue
         if answered != transaction_id:
