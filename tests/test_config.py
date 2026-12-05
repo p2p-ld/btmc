@@ -7,7 +7,13 @@ import pytest
 from torrent_models import LoadLimits
 
 from btmc import Config
-from btmc.config import DEFAULT_IP_BLOCKLIST, ClientConfig, Connections, PeerConfig
+from btmc.config import (
+    DEFAULT_IP_BLOCKLIST,
+    ClientConfig,
+    Connections,
+    PeerConfig,
+    SwarmConfig,
+)
 
 from .fixtures import FakeLimits
 
@@ -110,6 +116,31 @@ def test_connections_fit_in_open_files(
     assert config.peers.max_handshaking == 20
     assert config.torrents.max_open_files == 40
     assert len(recwarn) == (connections != configured)
+
+
+@pytest.mark.parametrize(
+    ("torrent", "configured", "candidates"),
+    [(30, 3000, 3000), (30, 30, 31), (None, 10, 10)],
+    ids=["more", "too few", "unlimited connections"],
+)
+@pytest.mark.limits
+def test_candidates_outnumber_connections(
+    recwarn: pytest.WarningsRecorder,
+    torrent: int | None,
+    configured: int,
+    candidates: int,
+):
+    """
+    A torrent knows more peers than it can be connected to, since the ones it knows
+    count the connected ones, warning that the setting is too low
+    """
+    config = Config(
+        swarm=SwarmConfig(max_candidates=configured),
+        peers=PeerConfig(connections=Connections(torrent=torrent)),
+    )
+    assert config.swarm.max_candidates == candidates
+    raised = [w for w in recwarn if "max_candidates" in str(w.message)]
+    assert len(raised) == (candidates != configured)
 
 
 @pytest.mark.limits
