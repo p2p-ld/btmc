@@ -207,6 +207,26 @@ class SwarmConfig:
     because it is used for ranked peer cycling,
     so must be larger than the maximum number of peers per torrent.
     """
+    turnover: float = 0.04
+    """
+    The share of a torrent's connections that are cycled out for better peers each time,
+    like libtorrent's ``peer_turnover``, at least one. 0 turns cycling off.
+    """
+    turnover_rate_half_life: float = 30
+    """
+    How quickly a peer's download rate forgets what it sent before: what it sent this long ago
+    counts half as much as what it sends now, so a peer that slows down ranks lower soon after
+    """
+    turnover_grace: float = 60
+    """How long a peer is connected before it can be cycled out, so its rate means something"""
+
+    turnover_cutoff: float = 0.9
+    """
+    How full a torrent's connections, see :attr:`.Connections.torrent`, are before any are
+    cycled out, like libtorrent's ``peer_turnover_cutoff``. Without a limit, none are.
+    """
+    turnover_interval: float = 300
+    """How often connections are cycled out, like libtorrent's ``peer_turnover_interval``"""
 
 
 @dataclass
