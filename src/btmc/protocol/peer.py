@@ -57,6 +57,7 @@ class CloseReason(StrEnum):
     IDLE = "idle"
     BANNED = "banned"
     NEEDED_ELSEWHERE = "connection needed by another torrent"
+    TURNOVER = "cycled out for a better peer"
     OUT_OF_RESOURCES = "out of resources, like file descriptors, to connect"
     STOPPING = "stopping"
     UNHANDLED_ERROR = "something went wrong on our side"
@@ -238,7 +239,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self._log.warning("couldn't connect: %r", e.__cause__)
                 self.close(CloseReason.OUT_OF_RESOURCES)
             else:
-                self._log.exception("Error establishing connection")
+                self._log.debug("couldn't connect: %r", e)
                 self.close(CloseReason.CONNECT_FAILED)
         except anyio.get_cancelled_exc_class():
             self.close(CloseReason.STOPPING)
@@ -292,8 +293,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
         except PeerError:
             self._log.exception("Peer Error!")
             self.close(CloseReason.PROTOCOL_ERROR)
-        except CONNECTION_ERRORS:
-            self._log.exception("Connection Lost!")
+        except CONNECTION_ERRORS as e:
+            self._log.debug("connection lost: %r", e)
             self.close(CloseReason.CONNECTION_LOST)
 
     async def _send_loop(
@@ -310,8 +311,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
                 await connection.send(data + self._take_queued(outgoing))
-        except CONNECTION_ERRORS:
-            self._log.exception("Exception in send loop")
+        except CONNECTION_ERRORS as e:
+            self._log.debug("connection lost while sending: %r", e)
             self.close(CloseReason.CONNECTION_LOST)
         finally:
             # the receive loop is waiting for bytes, and won't see the connection closing
