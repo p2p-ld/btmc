@@ -198,10 +198,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
     def __repr__(self) -> str:
         return f"<Peer {self.addr}>"
 
-    @property
-    def closed(self) -> bool:
-        return self.close_reason is not None
-
     # ---- the connection ----
 
     async def run(self) -> None:
@@ -214,7 +210,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
         connection = self._connection
         try:
             with anyio.CancelScope() as self._run_scope:
-                if self.closed:
+                # closed before it ran
+                if self.state is PeerState.STOPPING:
                     return
                 self._set_state(PeerState.CONNECTING)
                 self._outgoing, outgoing = anyio.create_memory_object_stream[bytes](math.inf)
@@ -245,7 +242,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
             self.close(CloseReason.STOPPING)
             raise
         finally:
-            self._set_state(PeerState.STOPPING)
             # every way of ending gives a reason, except an error nothing handled,
             # which goes on to whoever runs the peer
             self.close(CloseReason.UNHANDLED_ERROR)
@@ -263,7 +259,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self._receive_handshake(handshake, anyio.current_time())
             self.connected_at = anyio.current_time()
             self._set_state(PeerState.CONNECTED)
-            while not self.closed:
+            while self.state is PeerState.CONNECTED:
                 length = int.from_bytes(await connection.receive_exactly(4))
                 if length:
                     message_id = (await connection.receive_exactly(1))[0]
@@ -304,7 +300,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         done: anyio.CancelScope,
     ) -> None:
         try:
-            while not self.closed:
+            while self.state is not PeerState.STOPPING:
                 data = KeepAlive().encode()
                 with anyio.move_on_after(self.config.peers.keepalive_interval):
                     data = await outgoing.receive()
@@ -319,7 +315,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
             done.cancel()
 
     async def _timeout_loop(self) -> None:
-        while not self.closed:
+        while self.state is not PeerState.STOPPING:
             await anyio.sleep(self.config.peers.timeout_check_interval)
             self._check_timeouts(anyio.current_time())
 
@@ -388,7 +384,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self.requests.add(Block(index, begin, length))
             case Cancel(index=index, begin=begin, length=length):
                 self.requests.discard(Block(index, begin, length))
-        if not self.closed:
+        if self.state in (PeerState.CONNECTING, PeerState.CONNECTED):
             self._outgoing.send_nowait(msg.encode())
 
     def set_interested(self, interested: bool) -> None:
@@ -405,9 +401,10 @@ class Peer(Stateful[PeerState, PeerEvent]):
         Args:
             reason: why
         """
-        if not self.closed:
+        if self.state is not PeerState.STOPPING:
             self._log.debug("closed: %s", reason)
             self.close_reason = reason
+            self._set_state(PeerState.STOPPING)
             self._release_requests()
             if self._run_scope is not None:
                 self._run_scope.cancel()
