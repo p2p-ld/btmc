@@ -247,7 +247,7 @@ class TorrentHandle(Stateful[TorrentState, Never]):
                 if blocks is not None and await anyio.to_thread.run_sync(
                     piece_range.validate_data, blocks, limiter=self.shared.hashing
                 ):
-                    self.picker.found([index])
+                    self.picker.passed(index)
             self._log.info("found %d of %d pieces on disk", self.picker.have.count(), self.n_pieces)
         await self.store.create_resume(self.have)
 

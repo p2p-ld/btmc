@@ -109,6 +109,21 @@ def test_only_what_the_peer_has(picker):
     assert picker.pick(Bitfield.from_pieces(10, [1])) is None
 
 
+async def test_wanted_bitfield(picker):
+    """
+    The wanted bitfield has the wanted pieces we don't have,
+    whether they pass after being fetched or found on disk
+    """
+    picker.want([1, 2, 3])
+    assert picker._wanted_bitfield == Bitfield.from_pieces(10, [1, 2, 3])
+    picker.passed(1)
+    has = Bitfield.full(10)
+    while (block := picker.pick(has)) is not None and block.piece == 2:
+        picker.received(block)
+    picker.passed(2)
+    assert picker._wanted_bitfield == Bitfield.from_pieces(10, [3])
+
+
 def test_pieces_we_have_arent_wanted():
     picker = PiecePicker(TEN_PIECES.layout, Config(), Bitfield.from_pieces(10, [5]))
     wanted = []
@@ -227,41 +242,49 @@ def test_failed_piece_keeps_its_place(picker):
     assert picker.pick(Bitfield.from_pieces(10, [5, 6])) == Block(5, 0, 16384)
 
 
-def test_only_checking_pieces_pass_or_fail(picker):
+def test_only_checking_pieces_fail(picker):
     picker.want([5])
     with pytest.raises(ValueError):
-        picker.passed(5)
+        picker.failed(5)
     picker.pick(Bitfield.from_pieces(10, [5]))
     with pytest.raises(ValueError):
         picker.failed(5)
 
 
+def test_pieces_being_fetched_or_had_cant_pass(picker):
+    """A piece passes once: not while some of its blocks are being fetched, or after it passed"""
+    picker.want([5])
+    picker.pick(Bitfield.from_pieces(10, [5]))
+    with pytest.raises(ValueError):
+        picker.passed(5)
+    picker.passed(6)
+    with pytest.raises(ValueError):
+        picker.passed(6)
+
+
 async def test_found_on_disk(picker):
     """
-    Pieces found on disk are had, wanted or not, and whoever's waiting for them is done.
-    A piece that's been started can't be found.
+    Pieces whose data is on disk already pass without being fetched, wanted or not,
+    and whoever's waiting for them is done
     """
     had = []
     picker.add_callback(Event.PIECES_HAD, had.extend)
     async with anyio.create_task_group() as tg:
         tg.start_soon(picker.wait, [5])
         await anyio.wait_all_tasks_blocked()
-        picker.found([5, 8])
+        picker.passed(5)
+        picker.passed(8)
     assert list(picker.have) == [5, 8]
     assert had == [5, 8]
     assert picker.n_wanted == 0
-    picker.want([6])
-    picker.pick(Bitfield.from_pieces(10, [6]))
-    with pytest.raises(ValueError):
-        picker.found([6])
 
 
-async def test_found_doesnt_strand_waiters_for_wanted(picker):
-    """Finding pieces when nothing is wanted doesn't lose whoever's waiting for a want"""
+async def test_passing_doesnt_strand_waiters_for_wanted(picker):
+    """A piece passing when nothing is wanted doesn't lose whoever's waiting for a want"""
     async with anyio.create_task_group() as tg:
         tg.start_soon(picker.wait_for_wanted)
         await anyio.wait_all_tasks_blocked()
-        picker.found([5])
+        picker.passed(5)
         picker.want([6])
 
 

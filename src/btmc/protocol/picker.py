@@ -98,6 +98,8 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         """Pieces that passed their hash check and were written. Only the picker changes it."""
         self._wanted: dict[PieceIndex, _WantedPiece] = {}
         """Wanted pieces we don't have yet, in the order they were first wanted"""
+        self._wanted_bitfield = Bitfield(self.n_pieces)
+        """The same pieces as a bitfield, to compare with peers' quickly"""
         self._done: dict[PieceIndex, anyio.Event] = {}
         """Set when the piece passes, for anyone waiting for it"""
         self._has_wanted = anyio.Event()
@@ -132,6 +134,7 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         for index in pieces:
             if index not in self.have and index not in self._wanted:
                 self._wanted[index] = _WantedPiece(DEFAULT_PRIORITY)
+                self._wanted_bitfield.add(index)
                 new.append(index)
         if new:
             self._has_wanted.set()
@@ -147,7 +150,7 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
 
     def peer_has_wanted_pieces(self, has: Bitfield) -> bool:
         """Whether a peer with these pieces has any we want"""
-        return any(index in has for index in self._wanted)
+        return self._wanted_bitfield.intersects(has)
 
     async def wait(self, pieces: Iterable[PieceIndex]) -> None:
         """
@@ -175,46 +178,37 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
     # ---- checking ----
 
     def passed(self, index: PieceIndex) -> None:
-        """A piece passed its hash check and was written"""
-        self._checking(index)
-        del self._wanted[index]
-        if not self._wanted:
-            self._has_wanted = anyio.Event()
+        """
+        A piece passed its hash check and was written, so we have it: one we fetched,
+        or one whose data was on disk already, wanted or not.
+        Raises ValueError if we have it already, or some of its blocks are being fetched.
+        """
+        if index in self.have:
+            raise ValueError(f"piece {index} passed already")
+        piece = self._wanted.get(index)
+        if piece is not None:
+            if piece.state is PieceState.DOWNLOADING:
+                raise ValueError(f"piece {index} is being fetched, so it can't have passed")
+            del self._wanted[index]
+            self._wanted_bitfield.discard(index)
+            # nothing is wanted any more, so reset the event to wait for the next want
+            if not self._wanted:
+                self._has_wanted = anyio.Event()
         self.have.add(index)
         if (event := self._done.pop(index, None)) is not None:
             event.set()
         self._call(Event.PIECES_HAD, [index])
 
-    def found(self, pieces: list[PieceIndex]) -> None:
-        """
-        Pieces that passed their check without being fetched, because their data was
-        already on disk. Wanted ones can't have been started yet.
-        """
-        new = [index for index in pieces if index not in self.have]
-        had_wanted = bool(self._wanted)
-        for index in new:
-            piece = self._wanted.pop(index, None)
-            if piece is not None and piece.state is not PieceState.OPEN:
-                raise ValueError(f"piece {index} was started, so it can't be found on disk")
-            self.have.add(index)
-            if (event := self._done.pop(index, None)) is not None:
-                event.set()
-        # only replaced once it's been set, or whoever's waiting for it would miss the next want
-        if had_wanted and not self._wanted:
-            self._has_wanted = anyio.Event()
-        if new:
-            self._call(Event.PIECES_HAD, new)
-
     def failed(self, index: PieceIndex) -> None:
-        """A piece failed its hash check, so fetch it again"""
-        self._checking(index).state = PieceState.OPEN
-        self._call(Event.PIECES_OPENED, [index])
-
-    def _checking(self, index: PieceIndex) -> _WantedPiece:
+        """
+        A piece failed its hash check, so fetch it again.
+        Raises ValueError if it isn't waiting for its check.
+        """
         piece = self._wanted.get(index)
         if piece is None or piece.state is not PieceState.CHECKING:
             raise ValueError(f"piece {index} isn't waiting for its hash check")
-        return piece
+        piece.state = PieceState.OPEN
+        self._call(Event.PIECES_OPENED, [index])
 
     # ---- blocks ----
 
