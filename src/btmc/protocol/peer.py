@@ -224,6 +224,10 @@ class Peer(Stateful[PeerState, PeerEvent]):
                         Handshake(self.info_hash, self.shared.peer_id).encode()
                     )
                     async with self.shared.connections:
+                        # waiting for a place doesn't count against the time to connect
+                        # and handshake
+                        if self.remote_peer_id is None:
+                            self.received_at = anyio.current_time()
                         if connection is None:
                             with anyio.fail_after(self.config.peers.connect_timeout):
                                 connection = BufferedByteStream(
