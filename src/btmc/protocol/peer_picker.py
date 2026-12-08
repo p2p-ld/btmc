@@ -14,7 +14,7 @@ import anyio
 from torrent_models import Torrent
 
 from btmc.logging import init_logger
-from btmc.protocol.peer import Peer
+from btmc.protocol.peer import Peer, PeerState
 from btmc.protocol.shared import Shared
 from btmc.types import Addr
 from btmc.utils import info_hashes, torrent_name
@@ -46,15 +46,19 @@ class Candidate(NamedTuple):
 
 
 class _Rank(NamedTuple):
-    """How good a peer is to connect to, compared in order, higher is better"""
+    """
+    How good a peer is, to connect to or to stay connected to,
+    compared in order, higher is better
+    """
 
-    fewer_failures: int
-    """Minus its failures in a row"""
-    sooner_retry: float
-    """
-    Minus when it can be tried again, so never having been tried is best,
-    and of peers that have failed as often, the one that's waited longest goes first
-    """
+    failures: int
+    """-1 * number of failures (fewer failures are better)"""
+    retry_after: float
+    """-1 * the retry after time (peers that retry sooner are better)"""
+    interesting: bool
+    """Whether we're interested in it, see :attr:`._PeerRecord.interesting`"""
+    receive_rate: float
+    """How fast it sends us blocks, see :attr:`._PeerRecord.receive_rate`"""
     local: bool
     """Whether it's on a private network, like ours"""
     source: int
@@ -73,7 +77,21 @@ class _PeerRecord:
     failures: int = 0
     """Connections in a row that failed, see :attr:`.CloseReason.failed`"""
     retry_after: float = 0
-    """When it can be tried again, after its last connection"""
+    """When it can be tried again, after its last connection, or 0 while it's connected"""
+    receive_rate: float = 0
+    """
+    Bytes per second of blocks it sends us, averaged so that what it sent longer ago
+    counts for less, see :attr:`.SwarmConfig.turnover_rate_half_life`
+    """
+    interesting: bool = False
+    """
+    Whether we're interested in it, because it has pieces we want, see :attr:`.Peer.interested`,
+    like libtorrent's ``is_interesting``, as of the last :meth:`.PeerPicker.update_peers`
+    """
+    total_received: int = 0
+    """Total bytes received by this peer, stored to update rates over time"""
+    updated_at: float = 0
+    """When :attr:`.receive_rate` was last worked out"""
     tiebreak: float = field(default_factory=random.random)
     """Orders peers that are otherwise as good at random, so a peer can't choose to go first"""
     local: bool = field(init=False)
@@ -94,10 +112,37 @@ class _PeerRecord:
         self.rank = _Rank(
             -self.failures,
             -self.retry_after,
+            self.interesting,
+            self.receive_rate,
             self.local,
             self.sources.value,
             self.tiebreak,
         )
+
+    def update_received(self, received: int, now: float, half_life: float) -> None:
+        """
+        Update the receive rate, exponentially weighted by recency
+
+        Args:
+            received (int): The *total* received bytes of the peer
+            now (float): The current time, seconds
+            half_life (float): The half-life of the receive_rate estimate
+        """
+        if now > self.updated_at:
+            # what it sent since we last looked, as a rate, mixed in with what it sent before,
+            # which counts for half as much every half life
+            keep = 0.5 ** ((now - self.updated_at) / half_life)
+            recent = (received - self.total_received) / (now - self.updated_at)
+            self.receive_rate = keep * self.receive_rate + (1 - keep) * recent
+            self.total_received = received
+            self.updated_at = now
+
+    def reset(self, now: float) -> None:
+        """After some connection, reset the mutable counts of a ranking"""
+        self.failures = 0
+        self.retry_after = 0
+        self.total_received = 0
+        self.updated_at = now
 
 
 class PeerPicker:
@@ -111,7 +156,10 @@ class PeerPicker:
     a connection a peer made to us with :meth:`.accept`, giving it the peers it's connected to,
     so it only gives the swarm peers it should connect to.
 
-    Every peer it knows is in one ranked list, see :attr:`_Rank`.
+    Every peer it knows is in one ranked list, see :attr:`_Rank`, whether we're connected to it
+    or not. The swarm measures the peers it's connected to with :meth:`.update_peers`, so slow
+    peers and peers with nothing we want rank lower, and asks which of them to drop for better
+    ones with :meth:`.peers_to_drop`.
 
     After a connection ends, the peer waits :attr:`.SwarmConfig.retry` before it's tried again.
     If the connection failed, see :attr:`.CloseReason.failed`, it waits
@@ -119,8 +167,9 @@ class PeerPicker:
     and after :attr:`.SwarmConfig.max_failures` it's given up on for good.
     A successful connection resets its failure count.
 
-    It knows :attr:`.SwarmConfig.max_candidates` peers at most,
-    and forgets the worst peers with known failures when new peers would go above the limit.
+    It knows :attr:`.SwarmConfig.max_candidates` peers at most.
+    When it's full, a new peer takes the place of the worst peer if we gave up on it,
+    or it failed and is waiting to be tried again, and is left out otherwise.
 
     Args:
         torrent: the torrent
@@ -158,12 +207,17 @@ class PeerPicker:
             record = self._records.get(addr)
             if record is None:
                 if len(self._records) >= self.config.swarm.max_candidates:
-                    # the worst peer makes room if it has failed,
-                    # but if it hasn't failed, we don't know if it's any worse than this one
-                    if not self._ranked or not self._ranked[0].failures:
+                    # the worst peer makes room if we gave up on it, or it failed and is waiting,
+                    # which a peer we're connected to never is, see the class's docs.
+                    # one that hasn't failed is no worse than this one, as far as we know
+                    worst = self._ranked[0] if self._ranked else None
+                    if worst is None or not (
+                        worst.failures >= self.config.swarm.max_failures
+                        or (worst.failures and worst.retry_after > anyio.current_time())
+                    ):
                         self._log.debug("At max candidates, dropping peer %s", addr)
                         continue
-                    self._forget(self._ranked[0])
+                    self._forget(worst)
                 self._add(_PeerRecord(addr, source, [info_hash]))
                 continue
 
@@ -197,7 +251,7 @@ class PeerPicker:
             if record.retry_after > now:
                 # the rest that have failed as often wait longer, so go on to ones that
                 # have failed more: below everything that ranks at least this low
-                lowest = _Rank(-record.failures, -math.inf, False, 0, -math.inf)
+                lowest = _Rank(-record.failures, -math.inf, False, -math.inf, False, 0, -math.inf)
                 i = bisect.bisect_left(self._ranked, lowest, key=attrgetter("rank")) - 1
                 continue
             if (
@@ -223,17 +277,27 @@ class PeerPicker:
             or (ip_limit is not None and sum(a.ip == addr.ip for a in connected) >= ip_limit)
         ):
             return False
-        if addr not in self._records:
+        record = self._records.get(addr)
+        if record is None:
             self._add(_PeerRecord(addr, PeerSource.INCOMING, [info_hash]))
+        else:
+            record.failures = 0
+            record.retry_after = 0
+            self._resort(record)
         return True
 
     def connected(self, peer: Peer) -> None:
-        """A connection was made, so the peer works, and its failures are forgiven"""
+        """
+        A connection was made, so the peer works, and its failures are forgiven.
+        From now on, how fast it sends us blocks counts in its rank, see :meth:`.update_peers`.
+        """
         record = self._records.get(peer.addr)
-        # it may have been forgotten to make room while we connected to it
-        if record is None or not record.failures:
+        if record is None:
+            self._log.debug(
+                "peer %s had no record after a connection, likely from a ban", peer.addr
+            )
             return
-        record.failures = 0
+        record.reset(anyio.current_time())
         self._resort(record)
 
     def ended(self, peer: Peer) -> None:
@@ -244,20 +308,58 @@ class PeerPicker:
         """
         record = self._records.get(peer.addr)
         if record is None:
-            # banned, or forgotten to make room, while we were connected to it
+            self._log.debug("peer %s had no record after it ended, likely from a ban", peer.addr)
             return
         if not record.sources.connectable:
             self._forget(record)
             return
-        if peer.close_reason is not None and peer.close_reason.failed:
-            record.failures += 1
         if peer.connected_at is None:
             # if it's in more than one of a hybrid's swarms, it might not be in the one we tried
             record.info_hashes.append(record.info_hashes.pop(0))
+        if peer.close_reason is not None and peer.close_reason.failed:
+            record.failures += 1
         swarm = self.config.swarm
         wait = swarm.backoff * 2**record.failures if record.failures else swarm.retry
         record.retry_after = anyio.current_time() + wait
         self._resort(record)
+
+    def update_peers(self, now: float, peers: Collection[Peer]) -> None:
+        """
+        Measure how the ``peers`` we're connected to are doing, and rank them again:
+        whether we're interested in them, and how fast they send us blocks.
+        The only place either is worked out, so the swarm calls this as often as
+        it wants ranks to be fresh, before :meth:`.peers_to_drop`.
+        """
+        # FIXME: This is probably super slow, likely optimize after getting behavior in place
+        swarm = self.config.swarm
+        for peer in peers:
+            if peer.state is not PeerState.CONNECTED:
+                continue
+            record = self._records.get(peer.addr)
+            # banned while connected
+            if record is None:
+                continue
+            record.interesting = peer.interested
+            record.update_received(peer.received, now, swarm.turnover_rate_half_life)
+            self._resort(record)
+
+    def peers_to_drop(self, peers: Collection[Peer], n: int) -> list[Peer]:
+        """
+        The ``n`` worst of the ``peers`` we're connected to, worst first, or all of them
+        if there are fewer, for the swarm to drop for better ones.
+        They're judged by their ranks as of the last :meth:`.update_peers`.
+        """
+        ranked: list[tuple[_PeerRecord, Peer]] = []
+        for peer in peers:
+            record = self._records.get(peer.addr)
+            if record is None:
+                self._log.warning(
+                    "Peer %s has no record! this is almost certainly a bug!", peer.addr
+                )
+                continue
+            ranked.append((record, peer))
+        ranked.sort(key=lambda each: each[0].rank)
+        return [peer for _, peer in ranked[:n]]
 
     def banned(self, addr: Addr) -> None:
         """A peer was banned, so it's forgotten"""
