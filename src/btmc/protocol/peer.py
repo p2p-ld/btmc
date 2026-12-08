@@ -132,6 +132,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         now: when the connection was made, or when we started making it
         connection: an open connection. Without one, :meth:`.run` connects to the peer.
             For a peer that connected to us, use :meth:`.from_incoming`.
+        outgoing: whether we started the connection, rather than the peer
     """
 
     def __init__(
@@ -142,8 +143,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
         shared: Shared,
         now: float,
         connection: BufferedByteStream | None = None,
+        *,
+        outgoing: bool = True,
     ):
         self.addr = addr
+        self.outgoing = outgoing
         self.info_hash = info_hash
         self.shared = shared
         self.config = shared.config
@@ -186,7 +190,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         A peer that connected to us, whose handshake we've read from the connection.
         Raises PeerError if we can't accept the handshake, like when it's our own.
         """
-        peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection)
+        peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection, outgoing=False)
         try:
             peer._receive_handshake(handshake, now)
         except PeerError:
