@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from btmc.protocol.messages import PeerMessage
     from btmc.protocol.peer import Peer
     from btmc.protocol.peer_picker import PeerSource
+    from btmc.protocol.shared import BanReason
     from btmc.protocol.torrent import TorrentHandle
 
 
@@ -39,7 +40,16 @@ class Event(StrEnum):
     """
 
     BAN = auto()
-    """A peer was banned. Called with its address."""
+    """A peer was banned. Called with its address, and the :class:`.BanReason`."""
+    PAROLED = auto()
+    """
+    Peers were put on parole because a piece they sent blocks of failed its check.
+    See :class:`.PiecePicker`
+    """
+    PAROLE_ENDED = auto()
+    """
+    Peers came off parole, because a piece they sent passed or they were forgotten.
+    """
     BLOCK = auto()
     """A block we asked for arrived. Called with the block, its data, and who sent it."""
     CONNECTED = auto()
@@ -78,7 +88,8 @@ class Event(StrEnum):
 
 
 # the classes that only exist when type checking are names, for docs that evaluate the aliases
-type AddrCallback = Callable[[Addr], None]
+type BanCallback = Callable[[Addr, "BanReason"], None]
+type AddrsCallback = Callable[[list[Addr]], None]
 type BlockCallback = Callable[[Block, bytes, Addr], None]
 type PeerCallback = Callable[["Peer"], None]
 type PeersFoundCallback = Callable[[list[Addr], bytes, "PeerSource"], None]
@@ -129,7 +140,19 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
     def add_callback(
         self: CallbackMixin[Any, Literal[Event.BAN]],
         event: Literal[Event.BAN],
-        callback: AddrCallback,
+        callback: BanCallback,
+    ) -> None: ...
+    @overload
+    def add_callback(
+        self: CallbackMixin[Any, Literal[Event.PAROLED]],
+        event: Literal[Event.PAROLED],
+        callback: AddrsCallback,
+    ) -> None: ...
+    @overload
+    def add_callback(
+        self: CallbackMixin[Any, Literal[Event.PAROLE_ENDED]],
+        event: Literal[Event.PAROLE_ENDED],
+        callback: AddrsCallback,
     ) -> None: ...
     @overload
     def add_callback(
@@ -225,7 +248,25 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
     def _call(self, event: S, payload: Self, /) -> None: ...
     @overload
     def _call(
-        self: CallbackMixin[Any, Literal[Event.BAN]], event: Literal[Event.BAN], addr: Addr, /
+        self: CallbackMixin[Any, Literal[Event.BAN]],
+        event: Literal[Event.BAN],
+        addr: Addr,
+        reason: BanReason,
+        /,
+    ) -> None: ...
+    @overload
+    def _call(
+        self: CallbackMixin[Any, Literal[Event.PAROLED]],
+        event: Literal[Event.PAROLED],
+        addrs: list[Addr],
+        /,
+    ) -> None: ...
+    @overload
+    def _call(
+        self: CallbackMixin[Any, Literal[Event.PAROLE_ENDED]],
+        event: Literal[Event.PAROLE_ENDED],
+        addrs: list[Addr],
+        /,
     ) -> None: ...
     @overload
     def _call(
