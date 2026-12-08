@@ -81,6 +81,9 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     - a heartbeat, every :attr:`.SwarmConfig.connect_interval`, for what depends on time:
       retrying peers whose backoff has run out, and giving up connections
       other torrents are waiting for
+    - unless :attr:`.SwarmConfig.turnover` is 0, a turnover every
+      :attr:`.SwarmConfig.turnover_interval`, dropping the worst peers for better ones,
+      see :meth:`._turnover`
 
     Args:
         torrent: the torrent
@@ -158,6 +161,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
                     if known:
                         for info_hash in self.info_hashes:
                             self._call(Event.PEERS_FOUND, known, info_hash, PeerSource.KNOWN)
+                    if self.config.swarm.turnover:
+                        self._tg.start_soon(self._turnover_loop)
                     self._connect(anyio.current_time())
                     while True:
                         await anyio.sleep(self.config.swarm.connect_interval)
@@ -205,6 +210,44 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def _heartbeat(self, now: float) -> None:
         self._give_up_connections()
         self._connect(now)
+
+    async def _turnover_loop(self) -> None:
+        while True:
+            await anyio.sleep(self.config.swarm.turnover_interval)
+            try:
+                self._turnover(anyio.current_time())
+            except Exception:
+                self._log.exception("Unhandled exception turning over peers")
+
+    def _turnover(self, now: float) -> None:
+        """
+        Drop the worst peers for better ones, like libtorrent's peer turnover.
+        While the torrent has at least :attr:`.SwarmConfig.turnover_cutoff` of its connections,
+        it drops the :attr:`.SwarmConfig.turnover` share of them, at least one,
+        of the peers that have been connected for :attr:`.SwarmConfig.turnover_grace`,
+        and only as many as there are peers ready to take their places.
+        The places they leave are filled once they've closed.
+        """
+        swarm = self.config.swarm
+        limit = self.config.peers.connections.torrent
+        if limit is None or len(self.peers) < swarm.turnover_cutoff * limit:
+            return
+        droppable = []
+        for peer in self.peers.values():
+            if peer.state is not PeerState.CONNECTED:
+                # connecting peers are not eligible to be dropped
+                continue
+            # shouldn't be possible, but just for safety's sake...
+            assert peer.connected_at is not None, "Peer was CONNECTED without a connected_at time"
+            if now - peer.connected_at >= swarm.turnover_grace:
+                droppable.append(peer)
+
+        n = max(1, int(len(self.peers) * swarm.turnover))
+        # we only want to drop as many peers as there are possible replacements for
+        n = min(n, len(self.peer_picker.pick(now, self.peers, n)))
+        self.peer_picker.update_peers(now, self.peers.values())
+        for peer in self.peer_picker.peers_to_drop(droppable, n):
+            peer.close(CloseReason.TURNOVER)
 
     def _connect(self, now: float) -> None:
         """Connect to the best peers that are ready, as many as there are free places"""
@@ -303,8 +346,13 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self._connect(anyio.current_time())
 
     def _had(self, pieces: list[PieceIndex]) -> None:
-        """Pieces passed, making room for others to start, so ask every peer for blocks"""
+        """
+        Pieces passed, so stop being interested in peers with nothing else we want,
+        even ones choking us, like libtorrent. They made room for others to start,
+        so ask every peer for blocks.
+        """
         for peer in self.peers.values():
+            peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
             self._fill(peer)
         self._give_up_connections()
 
@@ -319,13 +367,25 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
             self._fill(other)
 
     def _peer_connected(self, peer: Peer) -> None:
-        # one connection per peer id, keeping the older one, like libtorrent
-        if any(
-            other is not peer and not other.closed and other.remote_peer_id == peer.remote_peer_id
-            for other in self.peers.values()
-        ):
-            peer.close(CloseReason.DUPLICATE)
-            return
+        assert peer.remote_peer_id is not None, "peer CONNECTED without setting a peer ID"
+        # we only know the peer ID after it connects,
+        # so this filtering for duplicates looks like it comes late,
+        # but this is the first place we can do it.
+        for other in self.peers.values():
+            if (
+                other is peer
+                or other.state is PeerState.STOPPING
+                or other.remote_peer_id != peer.remote_peer_id
+            ):
+                continue
+            # Like libtorrent, the one kept is the one started by
+            # whichever end has the greater peer id, so both ends close the same one
+            keep_outgoing = self.shared.peer_id > peer.remote_peer_id
+            if peer.outgoing == keep_outgoing:
+                other.close(CloseReason.DUPLICATE)
+            else:
+                peer.close(CloseReason.DUPLICATE)
+                return
         self._call(Event.CONNECTED, peer)
 
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
@@ -349,7 +409,7 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     def _fill(self, peer: Peer) -> None:
         """Request blocks until the peer's pipeline is full or it has nothing we want"""
-        if peer.choked or not peer.interested or peer.closed:
+        if peer.choked or not peer.interested or peer.state is not PeerState.CONNECTED:
             return
         while len(peer.requests) < self.config.peers.pipeline_depth:
             block = self.picker.pick(peer.has)
