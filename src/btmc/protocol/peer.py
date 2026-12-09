@@ -81,6 +81,22 @@ class CloseReason(StrEnum):
         """Whether the peer did something no working client does, so it gets banned"""
         return self is CloseReason.MALFORMED_MESSAGE
 
+    @property
+    def peer_caused(self) -> bool:
+        """
+        Whether the peer ended the connection, by going away, going quiet or breaking
+        the protocol, rather than us choosing to
+        """
+        return self in (
+            CloseReason.CONNECT_FAILED,
+            CloseReason.CONNECTION_LOST,
+            CloseReason.PROTOCOL_ERROR,
+            CloseReason.MALFORMED_MESSAGE,
+            CloseReason.NO_HANDSHAKE,
+            CloseReason.REQUESTS_TIMED_OUT,
+            CloseReason.IDLE,
+        )
+
 
 class PeerState(StrEnum):
     """What a connection to a peer is doing"""
@@ -101,7 +117,7 @@ class PeerState(StrEnum):
     """
 
 
-type PeerEvent = Literal[Event.MESSAGE, Event.RELEASED]
+type PeerEvent = Literal[Event.MESSAGE]
 """What callbacks can be added for, apart from states, see :class:`.Event`"""
 
 
@@ -161,7 +177,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
         self.choked = True
         self.interested = False
         self.requests: set[Block] = set()
-        """outstanding requests we have made"""
+        """
+        outstanding requests we have made. 
+        When the peer chokes us, they're forgotten once the :attr:`.Event.MESSAGE` 
+        callbacks for the ``Choke`` have run.
+        """
         self.received = 0
         """Bytes of blocks received"""
         self.close_reason: CloseReason | None = None
@@ -291,6 +311,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 msg = self._receive(received, anyio.current_time())
                 if msg is not None:
                     self._call(Event.MESSAGE, self, msg)
+                    if isinstance(msg, Choke):
+                        # FIXME: temporary, until the piece picker tracks outstanding requests.
+                        # A peer throws away our requests when it chokes us,
+                        # so they're forgotten, once the callbacks have given them back.
+                        self.requests.clear()
         except MalformedMessage:
             self._log.exception("Malformed message")
             self.close(CloseReason.MALFORMED_MESSAGE)
@@ -359,8 +384,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
         match msg:
             case Choke():
                 self.choked = True
-                # a peer throws away our requests when it chokes us
-                self._release_requests()
             case Unchoke():
                 self.choked = False
             case Have(index=index):
@@ -413,7 +436,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
             self._log.debug("closed: %s", reason)
             self.close_reason = reason
             self._set_state(PeerState.STOPPING)
-            self._release_requests()
             if self._run_scope is not None:
                 self._run_scope.cancel()
 
@@ -434,11 +456,3 @@ class Peer(Stateful[PeerState, PeerEvent]):
             self.close(CloseReason.REQUESTS_TIMED_OUT)
         elif now - self.received_at > self.config.peers.idle_timeout:
             self.close(CloseReason.IDLE)
-
-    def _release_requests(self) -> None:
-        """Forget our pending requests, and hand them to the ``"released"`` callbacks"""
-        if not self.requests:
-            return
-        released = sorted(self.requests)
-        self.requests.clear()
-        self._call(Event.RELEASED, self, released)
