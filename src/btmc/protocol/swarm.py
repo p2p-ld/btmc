@@ -16,6 +16,7 @@ from btmc.protocol.messages import (
     AnnounceRequest,
     Bitfield,
     BitfieldMessage,
+    Choke,
     Handshake,
     Have,
     PeerMessage,
@@ -74,8 +75,7 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     Its tasks, all in one task group until it's stopped:
 
     - one per connection, running the peer, which connects, hands each message that arrives
-      to :meth:`._handle_message` and the requests it won't answer to :meth:`._released`,
-      and closes itself
+      to :meth:`._handle_message`, and closes itself
     - one per tracker and info hash, announcing while anything is wanted
     - one per known peer given as a host name, looking it up
     - a heartbeat, every :attr:`.SwarmConfig.connect_interval`, for what depends on time:
@@ -283,14 +283,15 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     def _peer_ended(self, peer: Peer) -> None:
         """
-        A connection ended: forget it, ban the peer if warranted, and emit
-        a connection failed/disconnected event.
-        The only way a connection leaves the swarm, whatever closed it.
+        A connection ended: forget it, release its outstanding requests,
+        and emit a connection failed/disconnected event.
         """
         del self.peers[peer.addr]
-        # before saying it ended, so whoever hears about it can tell it's banned
-        if peer.close_reason is not None and peer.close_reason.ban:
-            self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
+        # FIXME: temporary, until the piece picker tracks outstanding requests itself
+        self.picker.release_blocks(peer)
+        self.picker.disconnected(peer.addr)
+        for other in self.peers.values():
+            self._fill(other)
         if peer.connected_at is None:
             self._call(Event.CONNECT_FAILED, peer)
         else:
@@ -309,7 +310,6 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def _start_peer(self, peer: Peer) -> None:
         assert self._tg is not None
         peer.add_callback(Event.MESSAGE, self._handle_message)
-        peer.add_callback(Event.RELEASED, self._released)
         peer.add_callback(PeerState.CONNECTED, self._peer_connected)
         self._tg.start_soon(self._run_peer, peer)
         # only once its task exists, which always starts, even if it's canceled first,
@@ -333,7 +333,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     def _opened(self, pieces: list[PieceIndex]) -> None:
         """
-        Pieces are open to fetch, because they were just wanted or failed their check:
+        Pieces are open to fetch, because they were just wanted, failed their check,
+        or were left half fetched by a peer on parole:
         tell the peers that have any of them we're interested, ask peers for blocks, and connect.
         A failed piece makes room for another to start, so every peer is asked.
         """
@@ -356,15 +357,9 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
             self._fill(peer)
         self._give_up_connections()
 
-    def _banned(self, addr: Addr) -> None:
+    def _banned(self, addr: Addr, reason: BanReason) -> None:
         if (peer := self.peers.get(addr)) is not None:
             peer.close(CloseReason.BANNED)
-
-    def _released(self, peer: Peer, blocks: list[Block]) -> None:
-        """A peer won't send blocks we asked it for, so ask the other peers"""
-        self.picker.release_blocks(blocks)
-        for other in self.peers.values():
-            self._fill(other)
 
     def _peer_connected(self, peer: Peer) -> None:
         assert peer.remote_peer_id is not None, "peer CONNECTED without setting a peer ID"
@@ -391,6 +386,10 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
         """Handle a message from a peer. A piece this completes goes on the queue to be checked."""
         match msg:
+            case Choke():
+                self.picker.release_blocks(peer)
+                for other in self.peers.values():
+                    self._fill(other)
             case Unchoke():
                 self._fill(peer)
             case Have(index=index):
@@ -412,7 +411,7 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         if peer.choked or not peer.interested or peer.state is not PeerState.CONNECTED:
             return
         while len(peer.requests) < self.config.peers.pipeline_depth:
-            block = self.picker.pick(peer.has)
+            block = self.picker.pick(peer.has, peer.addr)
             if block is None:
                 if not peer.requests:
                     peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
