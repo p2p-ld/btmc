@@ -1,9 +1,11 @@
 """The state of every piece of a torrent, and choosing which block to ask a peer for"""
 
+from __future__ import annotations
+
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal, Never
+from typing import TYPE_CHECKING, Any, Literal, Never
 
 import anyio
 from torrent_models.layout import FileLayout
@@ -14,7 +16,10 @@ from btmc.exceptions import PieceMissing
 from btmc.logging import init_logger
 from btmc.protocol.events import CallbackMixin, Event
 from btmc.protocol.messages import Bitfield
-from btmc.types import Block, BlockLength, BlockOffset, PieceIndex
+from btmc.types import Addr, Block, BlockLength, BlockOffset, PieceIndex
+
+if TYPE_CHECKING:
+    from btmc.protocol.peer import Peer
 
 DEFAULT_PRIORITY = 1
 
@@ -58,7 +63,6 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
     The state of every piece of a torrent.
 
     Liaises between the TorrentHandle and Swarm to coordinate which pieces to download.
-    Operates only on pieces and blocks, does not do any I/O and stores no peer info.
 
     A piece that hasn't been requested is not represented (implicitly has `UNWANTED` state).
     A piece that has been requested is added to `_wanted` with a Wanted piece state
@@ -76,11 +80,18 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
     when it's released with :meth:`.release_blocks`, like when that peer chokes us
     or goes away.
 
-    Padfiles at the end of a piece are all zeros, so they're never asked for (BEP 47).
+    Padfiles at the end of a piece are all zeros, so they're never asked for (BEP 47),
+    and a piece that's all padding is marked as "had" from the start, like libtorrent.
 
     Callbacks added with :meth:`.add_callback` are called with the pieces that just entered
     a state, see :data:`.PickerEvent`. Pieces wanted together come in one call,
     in the order they were wanted.
+
+    Parole: the :class:`.PeerPicker` decides who's on parole, and says so with
+    :meth:`.paroled` and :meth:`.parole_ended`. A peer on parole fetches one piece at a time,
+    alone: nobody else is asked for its blocks, and the peer starts no other piece
+    until its parole ends or the piece fails. If it chokes us, the piece waits for it,
+    and if it leaves, the piece is fetched again from the start, see :meth:`.disconnected`.
 
     Args:
         layout: the torrent's pieces and files
@@ -95,7 +106,7 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         self._layout = layout
         self._max_checking = config.torrents.max_pieces_checking
         self.have = Bitfield(self.n_pieces) if have is None else have
-        """Pieces that passed their hash check and were written. Only the picker changes it."""
+        """Pieces that passed their hash check and were written"""
         self._wanted: dict[PieceIndex, _WantedPiece] = {}
         """Wanted pieces we don't have yet, in the order they were first wanted"""
         self._wanted_bitfield = Bitfield(self.n_pieces)
@@ -105,6 +116,17 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         self._has_wanted = anyio.Event()
         """Set while anything is wanted, and replaced with a new one when nothing is"""
         self._closed = False
+        self._parole_pieces: dict[Addr, PieceIndex | None] = {}
+        """
+        Peers on parole mapped to the piece they've been assigned,
+        or None if on parole but unassigned.
+        """
+
+        # mark pieces that are all padding as already done
+        for index in range(self.n_pieces):
+            piece_range = layout.piece_range(index)
+            if piece_range.padding == piece_range.size:
+                self.have.add(index)
 
     @property
     def n_wanted(self) -> int:
@@ -210,51 +232,73 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         piece.state = PieceState.OPEN
         self._call(Event.PIECES_OPENED, [index])
 
+    # ---- parole ----
+
+    def paroled(self, addrs: list[Addr]) -> None:
+        """Peers were put on parole, so they fetch whole pieces alone"""
+        for addr in addrs:
+            self._parole_pieces.setdefault(addr, None)
+
+    def parole_ended(self, addrs: list[Addr]) -> None:
+        """Peers came off parole, so their pieces are open to anyone"""
+        for addr in addrs:
+            self._parole_pieces.pop(addr, None)
+
     # ---- blocks ----
 
-    def pick(self, has: Bitfield) -> Block | None:
+    def pick(self, has: Bitfield, addr: Addr) -> Block | None:
         """
-        The next block to ask a peer for, if it has any we want
+        The next block to ask the peer at ``addr`` for, if it has any we want.
+        A peer on parole only fetches whole pieces alone, see the class's docs.
 
         Limit yielding pieces according to the _max_checking value -
         applies backpressure to fetching by not requesting more blocks
         while our hashing queue is full.
         """
+        # handle parole - take a block from our assigned piece if possible
+        on_parole = addr in self._parole_pieces
+        if (own := self._parole_pieces.get(addr)) is not None:
+            own_piece = self._wanted.get(own)
+            if own_piece is None or own_piece.state is not PieceState.DOWNLOADING:
+                # its piece is waiting for its check, passed it or failed it, so nothing more
+                # until its parole ends or it's banned
+                return None
+            return self._take(own, own_piece) if own_piece.unrequested else None
+
+        owned = set(self._parole_pieces.values())
         first_open: tuple[PieceIndex, _WantedPiece] | None = None
         checking = 0
         for index, piece in self._wanted.items():
             match piece.state:
                 case PieceState.CHECKING:
                     checking += 1
-                case PieceState.DOWNLOADING if index in has and piece.unrequested:
+                case PieceState.DOWNLOADING if (
+                    not on_parole and index not in owned and index in has and piece.unrequested
+                ):
                     return self._take(index, piece)
-                case PieceState.OPEN if first_open is None and index in has:
+                case PieceState.OPEN if first_open is None and index in has and index not in owned:
                     first_open = (index, piece)
+
+        # no new piece was found to start
+        # or backpressure - don't start new pieces until we have room to check them.
         if first_open is None or checking >= self._max_checking:
             return None
+        # no currently downloading piece was found, start a new piece
         index, piece = first_open
-        if not self._start(index, piece):
-            # it was all padding, so it's checking already, and another piece might have blocks
-            return self.pick(has)
+        self._start(index, piece)
+        if on_parole:
+            self._parole_pieces[addr] = index
         return self._take(index, piece)
 
-    def _start(self, index: PieceIndex, piece: _WantedPiece) -> bool:
-        """
-        Split a piece into the blocks to ask for, leaving out the padfiles at its end.
-        False if it's all padding, so there's nothing to ask for and it's checking already.
-        """
+    def _start(self, index: PieceIndex, piece: _WantedPiece) -> None:
+        """Split a piece into the blocks to ask for, leaving out the padfiles at its end"""
         piece_range = self._layout.piece_range(index)
         size = piece_range.size - piece_range.padding
         piece.blocks = {b: min(BLOCK_SIZE, size - b) for b in range(0, size, BLOCK_SIZE)}
         piece.unrequested = dict.fromkeys(piece.blocks)
         piece.received = set()
-        if piece.blocks:
-            piece.state = PieceState.DOWNLOADING
-            self._call(Event.PIECES_STARTED, [index])
-        else:
-            piece.state = PieceState.CHECKING
-            self._call(Event.PIECES_ARRIVED, [index])
-        return bool(piece.blocks)
+        piece.state = PieceState.DOWNLOADING
+        self._call(Event.PIECES_STARTED, [index])
 
     @staticmethod
     def _take(index: PieceIndex, piece: _WantedPiece) -> Block:
@@ -282,9 +326,9 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
             self._call(Event.PIECES_ARRIVED, [block.piece])
         return True
 
-    def release_blocks(self, blocks: Iterable[Block]) -> None:
+    def release_blocks(self, peer: Peer) -> None:
         """Put blocks back up for grabs"""
-        for block in blocks:
+        for block in sorted(peer.requests):
             piece = self._wanted.get(block.piece)
             if (
                 piece is not None
@@ -292,3 +336,20 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
                 and block.begin not in piece.received
             ):
                 piece.unrequested[block.begin] = None
+
+    def disconnected(self, addr: Addr) -> None:
+        """
+        A peer's connection ended. If it was on parole and partway through the piece it was
+        fetching alone, that piece is fetched again from the start, by anyone,
+        so what it sent isn't mixed with what others send.
+        """
+        # FIXME: temporary. Revisit once the piece picker tracks outstanding requests itself,
+        # along with how a choke and a peer leaving give blocks back.
+        if (index := self._parole_pieces.get(addr)) is None:
+            return
+        # it stays on parole, without a piece, until it starts another
+        self._parole_pieces[addr] = None
+        piece = self._wanted.get(index)
+        if piece is not None and piece.state is PieceState.DOWNLOADING:
+            piece.state = PieceState.OPEN
+            self._call(Event.PIECES_OPENED, [index])
