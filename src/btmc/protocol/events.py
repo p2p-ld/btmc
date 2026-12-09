@@ -69,11 +69,6 @@ class Event(StrEnum):
     """A torrent was removed, or stopped because its client is stopping. Called with the torrent."""
     MESSAGE = auto()
     """A message arrived that changes something. Called with the peer and the message."""
-    RELEASED = auto()
-    """
-    A peer won't answer requests we made, because it choked us or the connection closed.
-    Called with the peer and the blocks we'd asked for, in order.
-    """
     PIECES_OPENED = auto()
     """
     Pieces are open to fetch, because they were just wanted, or failed their check.
@@ -95,7 +90,6 @@ type PeerCallback = Callable[["Peer"], None]
 type PeersFoundCallback = Callable[[list[Addr], bytes, "PeerSource"], None]
 type TorrentCallback = Callable[["TorrentHandle"], None]
 type MessageCallback = Callable[["Peer", "PeerMessage"], None]
-type ReleasedCallback = Callable[["Peer", list[Block]], None]
 type PiecesCallback = Callable[[list[PieceIndex]], None]
 
 S = TypeVar("S", bound=StrEnum)
@@ -201,12 +195,6 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
         self: CallbackMixin[Any, Literal[Event.MESSAGE]],
         event: Literal[Event.MESSAGE],
         callback: MessageCallback,
-    ) -> None: ...
-    @overload
-    def add_callback(
-        self: CallbackMixin[Any, Literal[Event.RELEASED]],
-        event: Literal[Event.RELEASED],
-        callback: ReleasedCallback,
     ) -> None: ...
     @overload
     def add_callback(
@@ -327,14 +315,6 @@ class CallbackMixin(Logged, Generic[S, E]):  # noqa: UP046
         event: Literal[Event.MESSAGE],
         peer: Peer,
         message: PeerMessage,
-        /,
-    ) -> None: ...
-    @overload
-    def _call(
-        self: CallbackMixin[Any, Literal[Event.RELEASED]],
-        event: Literal[Event.RELEASED],
-        peer: Peer,
-        blocks: list[Block],
         /,
     ) -> None: ...
     @overload
