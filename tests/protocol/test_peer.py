@@ -60,8 +60,10 @@ async def test_run(peer, remote, caplog):
     await remote.send_eof()
     await peer.wait_state(PeerState.STOPPED)
     assert peer.close_reason is CloseReason.CONNECTION_LOST
+    # connections ending is ordinary, so it's only logged for debugging
     assert any(
-        isinstance(r.exc_info[1], anyio.IncompleteRead) for r in caplog.records if r.exc_info
+        r.levelno == logging.DEBUG and any(isinstance(a, anyio.IncompleteRead) for a in r.args)
+        for r in caplog.records
     )
     assert peer.shared.connections.borrowed_tokens == 0
 
@@ -110,15 +112,19 @@ async def test_out_of_files_to_connect(new_peer, out_of_files):
     """Running out of file descriptors to connect with isn't held against the peer"""
     await new_peer.run()
     assert new_peer.close_reason is CloseReason.OUT_OF_RESOURCES
-    assert not new_peer.penalize
+    assert not new_peer.close_reason.failed
 
 
 @pytest.mark.parametrize(
     "config", [{"peers": PeerConfig(connections=Connections(client=1))}], indirect=True
 )
 async def test_closed_before_running(new_peer):
-    """A peer closed before it runs doesn't wait for a place in the connection limit"""
+    """
+    A peer closed before it runs is stopping until it does,
+    and then doesn't wait for a place in the connection limit
+    """
     new_peer.close(CloseReason.STOPPING)
+    assert new_peer.state is PeerState.STOPPING
     async with new_peer.shared.connections:
         with anyio.fail_after(1):
             await new_peer.run()
@@ -203,7 +209,7 @@ async def test_long_unknown_message(peer, remote):
     """An unknown message too long to skip closes the peer before its body is read"""
     await remote.send(Unknown(20, bytes(10)).encode())
     await anyio.wait_all_tasks_blocked()
-    assert not peer.closed
+    assert peer.state is PeerState.CONNECTED
     await remote.send((2**30).to_bytes(4) + bytes([20]))
     await peer.wait_state(PeerState.STOPPED)
     assert peer.close_reason is CloseReason.PROTOCOL_ERROR
@@ -376,31 +382,21 @@ async def test_requests(peer, remote):
 
 
 @incoming
-async def test_choke_releases_requests(peer, remote):
-    """A peer throws away our requests when it chokes us, so they're handed back, in order"""
-    calls: list[list[Block]] = []
-    peer.add_callback(Event.RELEASED, lambda _, blocks: calls.append(blocks))
+async def test_choke_forgets_requests(peer, remote):
+    """
+    A peer throws away our requests when it chokes us, so it forgets them,
+    once the message callbacks have found them on the peer
+    """
+    seen: list[tuple[PeerMessage, list[Block]]] = []
+    peer.add_callback(Event.MESSAGE, lambda p, msg: seen.append((msg, sorted(p.requests))))
     await remote.send(Unchoke().encode())
     await anyio.wait_all_tasks_blocked()
     peer.send(Request(2, 0, 3))
     peer.send(Request(1, 0, 3))
     await remote.send(Choke().encode())
     await anyio.wait_all_tasks_blocked()
-    assert calls == [[Block(1, 0, 3), Block(2, 0, 3)]]
+    assert seen[-1] == (Choke(), [Block(1, 0, 3), Block(2, 0, 3)])
     assert peer.requests == set()
-    # nothing more to hand back after that
-    await remote.send(Choke().encode())
-    await anyio.wait_all_tasks_blocked()
-    assert len(calls) == 1
-
-
-@incoming
-async def test_close_releases_requests(peer):
-    calls: list[list[Block]] = []
-    peer.add_callback(Event.RELEASED, lambda _, blocks: calls.append(blocks))
-    peer.send(Request(1, 0, 3))
-    peer.close(CloseReason.IDLE)
-    assert calls == [[Block(1, 0, 3)]]
 
 
 # ---- timeouts ----
@@ -412,9 +408,34 @@ async def test_no_handshake(new_peer):
     limit = new_peer.received_at + timeouts.connect_timeout + timeouts.handshake_timeout
     # a second inside the limit, since the clock's times don't add up exactly
     new_peer._check_timeouts(limit - 1)
-    assert not new_peer.closed
+    assert new_peer.state is PeerState.STOPPED
     new_peer._check_timeouts(limit + 1)
     assert new_peer.close_reason is CloseReason.NO_HANDSHAKE
+
+
+@pytest.mark.parametrize(
+    "config", [{"peers": PeerConfig(connections=Connections(client=1))}], indirect=True
+)
+@pytest.mark.limits
+async def test_no_handshake_counts_from_getting_a_place(clock, new_peer):
+    """
+    However long a peer waits for a place in the connection limit,
+    it has the whole time to connect and handshake once it has one
+    """
+    timeouts = new_peer.config.peers
+    allowed = timeouts.connect_timeout + timeouts.handshake_timeout
+    async with anyio.create_task_group() as tg:
+        async with new_peer.shared.connections:
+            tg.start_soon(new_peer.run)
+            await anyio.wait_all_tasks_blocked()
+            assert new_peer.state is PeerState.CONNECTING
+            clock.now += 2 * allowed
+        await anyio.wait_all_tasks_blocked()
+        # a second inside the limit, since the clock's times don't add up exactly
+        new_peer._check_timeouts(clock.now + allowed - 1)
+        assert new_peer.state is PeerState.CONNECTING
+        new_peer._check_timeouts(clock.now + allowed + 1)
+        assert new_peer.close_reason is CloseReason.NO_HANDSHAKE
 
 
 @incoming
@@ -428,7 +449,7 @@ async def test_requests_time_out(peer):
     # a second inside the limit, since the clock's times don't add up exactly
     peer._receive(Have(2), start + timeout - 1)
     peer._check_timeouts(start + timeout - 1)
-    assert not peer.closed
+    assert peer.state is PeerState.CONNECTED
     peer._check_timeouts(start + timeout + 1)
     assert peer.close_reason is CloseReason.REQUESTS_TIMED_OUT
 
@@ -438,6 +459,6 @@ async def test_requests_time_out(peer):
 async def test_idle(new_peer):
     limit = new_peer.received_at + new_peer.config.peers.idle_timeout
     new_peer._check_timeouts(limit - 1)
-    assert not new_peer.closed
+    assert new_peer.state is PeerState.STOPPED
     new_peer._check_timeouts(limit + 1)
     assert new_peer.close_reason is CloseReason.IDLE
