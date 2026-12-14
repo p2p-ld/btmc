@@ -77,11 +77,6 @@ class CloseReason(StrEnum):
         )
 
     @property
-    def ban(self) -> bool:
-        """Whether the peer did something no working client does, so it gets banned"""
-        return self is CloseReason.MALFORMED_MESSAGE
-
-    @property
     def peer_caused(self) -> bool:
         """
         Whether the peer ended the connection, by going away, going quiet or breaking

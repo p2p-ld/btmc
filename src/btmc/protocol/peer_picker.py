@@ -1,24 +1,29 @@
 """Tracking the quality of peers, picking which to connect to and which to cycle out."""
 
+from __future__ import annotations
+
 import bisect
-import math
+import hashlib
 import random
 from collections import Counter
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from enum import Flag, auto
 from operator import attrgetter
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Never
 
 import anyio
 from torrent_models import Torrent
 
 from btmc.logging import init_logger
-from btmc.protocol.peer import Peer, PeerState
-from btmc.protocol.shared import Shared
-from btmc.types import Addr
+from btmc.protocol.events import CallbackMixin, Event
+from btmc.protocol.peer import CloseReason, Peer, PeerState
+from btmc.protocol.shared import BanReason, Shared
+from btmc.types import Addr, Block
 from btmc.utils import info_hashes, torrent_name
 
+if TYPE_CHECKING:
+    from btmc.protocol.torrent import ReceivedPiece
 
 class PeerSource(Flag):
     """
@@ -36,6 +41,15 @@ class PeerSource(Flag):
     def connectable(self) -> bool:
         """Whether we can connect to the peer, which we can't if it only ever connected to us"""
         return bool(self & ~PeerSource.INCOMING)
+
+
+MAX_TRUST = 8
+"""The most trust a peer can build up, from pieces it sent that passed, like libtorrent"""
+BAN_TRUST = -7
+"""A peer whose trust falls this low, from pieces it sent that failed, is banned, like libtorrent"""
+
+type PeerPickerEvent = Literal[Event.BAN, Event.PAROLED, Event.PAROLE_ENDED]
+"""What callbacks can be added for, see :class:`.Event`"""
 
 
 class Candidate(NamedTuple):
@@ -57,8 +71,22 @@ class _Rank(NamedTuple):
     """-1 * the retry after time (peers that retry sooner are better)"""
     interesting: bool
     """Whether we're interested in it, see :attr:`._PeerRecord.interesting`"""
-    receive_rate: float
-    """How fast it sends us blocks, see :attr:`._PeerRecord.receive_rate`"""
+    not_on_parole: bool
+    """Whether it isn't on parole, see :attr:`._PeerRecord.on_parole`"""
+    rate_band: int
+    """
+    How fast it sends us blocks, see :attr:`._PeerRecord.receive_rate`, in powers of two:
+    peers within about twice each other's rate rank the same here, 
+    so it is possible for following fields to actually contribute to the ranking.
+    We only care about "roughly how fast this peer goes" on balance with 
+    following fields like trust and chokedness.
+    """
+    trust_points: int
+    """How much we trust it to send good data, see :attr:`._PeerRecord.trust_points`"""
+    unchoked: bool
+    """Whether it isn't choking us, see :attr:`._PeerRecord.choked`"""
+    received_at: float
+    """When it last sent us anything, the later the better"""
     local: bool
     """Whether it's on a private network, like ours"""
     source: int
@@ -76,6 +104,12 @@ class _PeerRecord:
     """The torrent's info hashes the peer is in the swarm for. The first is tried next."""
     failures: int = 0
     """Connections in a row that failed, see :attr:`.CloseReason.failed`"""
+    trust_points: int = 0
+    """
+    How much we trust it to send good data, more is better. See :meth:`.trust` and :meth:`.distrust`
+    """
+    on_parole: bool = False
+    """Whether this peer is on parole or not, see :class:`.PiecePicker`."""
     retry_after: float = 0
     """When it can be tried again, after its last connection, or 0 while it's connected"""
     receive_rate: float = 0
@@ -83,6 +117,10 @@ class _PeerRecord:
     Bytes per second of blocks it sends us, averaged so that what it sent longer ago
     counts for less, see :attr:`.SwarmConfig.turnover_rate_half_life`
     """
+    choked: bool = True
+    """Whether it's choking us, as of the last :meth:`.PeerPicker.update_peers`"""
+    received_at: float = 0
+    """When it last sent us anything, as of the last :meth:`.PeerPicker.update_peers`"""
     interesting: bool = False
     """
     Whether we're interested in it, because it has pieces we want, see :attr:`.Peer.interested`,
@@ -113,7 +151,11 @@ class _PeerRecord:
             -self.failures,
             -self.retry_after,
             self.interesting,
-            self.receive_rate,
+            not self.on_parole,
+            int(self.receive_rate).bit_length(),  # round down, power of two
+            self.trust_points,
+            not self.choked,
+            self.received_at,
             self.local,
             self.sources.value,
             self.tiebreak,
@@ -137,6 +179,20 @@ class _PeerRecord:
             self.total_received = received
             self.updated_at = now
 
+    def trust(self, n: int = 1) -> None:
+        """Increment trust, up to :data:`.MAX_TRUST`"""
+        self.trust_points = min(self.trust_points + abs(n), MAX_TRUST)
+
+    def distrust(self, n: int = 2) -> bool:
+        """
+        Decrement trust.
+
+        Returns ``True`` if its trust has run out, at :data:`.BAN_TRUST`,
+        and the peer should be banned.
+        """
+        self.trust_points = max(self.trust_points - abs(n), BAN_TRUST)
+        return self.trust_points <= BAN_TRUST
+
     def reset(self, now: float) -> None:
         """After some connection, reset the mutable counts of a ranking"""
         self.failures = 0
@@ -145,7 +201,54 @@ class _PeerRecord:
         self.updated_at = now
 
 
-class PeerPicker:
+class _RankedList:
+    """
+    Peer records sorted by their :attr:`._PeerRecord.rank`, best last.
+
+    A record keeps the rank it was added with, which is how it's found again,
+    so after what it ranks by changes, it's put in its place again with :meth:`.resort`.
+    """
+
+    def __init__(self) -> None:
+        self._records: list[_PeerRecord] = []
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __getitem__(self, i: int) -> _PeerRecord:
+        return self._records[i]
+
+    def add(self, record: _PeerRecord) -> None:
+        record.rerank()
+        bisect.insort(self._records, record, key=attrgetter("rank"))
+
+    def remove(self, record: _PeerRecord) -> None:
+        # found by the rank it was added with: slower in the best case than list.remove(),
+        # but much faster than the worst case
+        i = self.bisect_left(record.rank)
+        # peers only rank the same by chance, so if it's not the first, it's soon after
+        try:
+            while self._records[i] is not record:
+                i += 1
+        except IndexError as e:
+            raise ValueError(f"{record.addr} is not in the peer candidates list!") from e
+
+        del self._records[i]
+
+    def resort(self, record: _PeerRecord) -> None:
+        """Put a record in its place again, after what it ranks by has changed"""
+        self.remove(record)
+        self.add(record)
+
+    def bisect_left(self, rank: tuple[Any, ...]) -> int:
+        """
+        Where a record of this rank would go, before any that rank the same.
+        The rank can be just its first fields.
+        """
+        return bisect.bisect_left(self._records, rank, key=attrgetter("rank"))
+
+
+class PeerPicker(CallbackMixin[Never, PeerPickerEvent]):
     """
     The peers a torrent knows of, and which of them to connect to next.
 
@@ -155,6 +258,11 @@ class PeerPicker:
     The swarm asks it for peers to fill its free places with :meth:`.pick`, and whether to take
     a connection a peer made to us with :meth:`.accept`, giving it the peers it's connected to,
     so it only gives the swarm peers it should connect to.
+
+    Handles all peer quality and banning logic, including parole (see :class:`.PiecePicker`),
+    and incrementing trust and distrust from bad data et al.
+    Initiates peer bans by emitting :attr:`.Event.BAN` events,
+    and parole by emitting :attr:`.Event.PAROLED` and `:attr:`.Event.PAROLE_ENDED` .
 
     Every peer it knows is in one ranked list, see :attr:`_Rank`, whether we're connected to it
     or not. The swarm measures the peers it's connected to with :meth:`.update_peers`, so slow
@@ -181,14 +289,13 @@ class PeerPicker:
         self.shared = shared
         self.config = shared.config
         self._log = init_logger("protocol.peer_picker", self.config, torrent_name(torrent))
+        super().__init__(PeerPickerEvent)
         self.info_hashes = info_hashes(torrent)
         self._records: dict[Addr, _PeerRecord] = {}
         """Every peer we know of"""
-        self._ranked: list[_PeerRecord] = []
-        """
-        The same peers, sorted by their rank, best last.
-        Only changed by :meth:`._add` and :meth:`._forget`.
-        """
+        self._smart_ban = SmartBan()
+        self._ranked = _RankedList()
+        """The same peers, by rank. Only :meth:`._add` and :meth:`._forget` add and remove them."""
 
     def found(self, addrs: list[Addr], info_hash: bytes, source: PeerSource) -> None:
         """
@@ -227,7 +334,7 @@ class PeerPicker:
                 record.info_hashes.sort(key=self.info_hashes.index)
             if source not in record.sources:
                 record.sources |= source
-                self._resort(record)
+                self._ranked.resort(record)
 
     def pick(self, now: float, connected: Collection[Addr], n: float) -> list[Candidate]:
         """
@@ -250,9 +357,9 @@ class PeerPicker:
                 break
             if record.retry_after > now:
                 # the rest that have failed as often wait longer, so go on to ones that
-                # have failed more: below everything that ranks at least this low
-                lowest = _Rank(-record.failures, -math.inf, False, -math.inf, False, 0, -math.inf)
-                i = bisect.bisect_left(self._ranked, lowest, key=attrgetter("rank")) - 1
+                # have failed more: a rank's first field alone sorts before every rank
+                # that starts with it
+                i = self._ranked.bisect_left((record.rank.failures,)) - 1
                 continue
             if (
                 record.sources.connectable
@@ -283,7 +390,7 @@ class PeerPicker:
         else:
             record.failures = 0
             record.retry_after = 0
-            self._resort(record)
+            self._ranked.resort(record)
         return True
 
     def connected(self, peer: Peer) -> None:
@@ -291,27 +398,40 @@ class PeerPicker:
         A connection was made, so the peer works, and its failures are forgiven.
         From now on, how fast it sends us blocks counts in its rank, see :meth:`.update_peers`.
         """
-        record = self._records.get(peer.addr)
-        if record is None:
-            self._log.debug(
-                "peer %s had no record after a connection, likely from a ban", peer.addr
-            )
+        if (record := self._get_record(peer.addr)) is None:
             return
         record.reset(anyio.current_time())
-        self._resort(record)
+        self._ranked.resort(record)
 
     def ended(self, peer: Peer) -> None:
         """
         A connection ended, whether it was made or not, so the peer waits before it's tried
         again, and is given up on if it's failed too many times. A peer we can only know
-        from connecting to us is forgotten.
+        from connecting to us is forgotten, and one that sent a malformed message,
+        which no working client does, is banned.
+
+        A peer on parole loses a point of trust when a connection it made with us ends by its
+        own doing, see :attr:`.CloseReason.peer_caused`, since that throws away the piece
+        it was fetching alone before we can tell whether it's good,
+        see :meth:`.PiecePicker.disconnected`.
         """
-        record = self._records.get(peer.addr)
-        if record is None:
-            self._log.debug("peer %s had no record after it ended, likely from a ban", peer.addr)
+        if (record := self._get_record(peer.addr)) is None:
+            return
+        if peer.close_reason is CloseReason.MALFORMED_MESSAGE:
+            # it comes back from every torrent's shared bans to banned(), which forgets it
+            self._call(Event.BAN, peer.addr, BanReason.MALFORMED_MESSAGE)
             return
         if not record.sources.connectable:
             self._forget(record)
+            return
+        if (
+            record.on_parole
+            and peer.connected_at is not None
+            and peer.close_reason is not None
+            and peer.close_reason.peer_caused
+            and record.distrust(1)
+        ):
+            self._call(Event.BAN, peer.addr, BanReason.BAD_DATA)
             return
         if peer.connected_at is None:
             # if it's in more than one of a hybrid's swarms, it might not be in the one we tried
@@ -321,7 +441,7 @@ class PeerPicker:
         swarm = self.config.swarm
         wait = swarm.backoff * 2**record.failures if record.failures else swarm.retry
         record.retry_after = anyio.current_time() + wait
-        self._resort(record)
+        self._ranked.resort(record)
 
     def update_peers(self, now: float, peers: Collection[Peer]) -> None:
         """
@@ -335,13 +455,13 @@ class PeerPicker:
         for peer in peers:
             if peer.state is not PeerState.CONNECTED:
                 continue
-            record = self._records.get(peer.addr)
-            # banned while connected
-            if record is None:
+            if (record := self._get_record(peer.addr)) is None:
                 continue
             record.interesting = peer.interested
+            record.choked = peer.choked
+            record.received_at = peer.received_at
             record.update_received(peer.received, now, swarm.turnover_rate_half_life)
-            self._resort(record)
+            self._ranked.resort(record)
 
     def peers_to_drop(self, peers: Collection[Peer], n: int) -> list[Peer]:
         """
@@ -351,40 +471,113 @@ class PeerPicker:
         """
         ranked: list[tuple[_PeerRecord, Peer]] = []
         for peer in peers:
-            record = self._records.get(peer.addr)
-            if record is None:
-                self._log.warning(
-                    "Peer %s has no record! this is almost certainly a bug!", peer.addr
-                )
+            if (record := self._get_record(peer.addr)) is None:
                 continue
             ranked.append((record, peer))
         ranked.sort(key=lambda each: each[0].rank)
         return [peer for _, peer in ranked[:n]]
 
-    def banned(self, addr: Addr) -> None:
-        """A peer was banned, so it's forgotten"""
+    def checked(self, piece: ReceivedPiece, ok: bool) -> None:
+        """
+        How a piece's hash check went. Whoever sent its blocks gains trust if it passed,
+        and is distrusted if it failed, like libtorrent.
+
+        A peer is banned for bad data once its trust runs out,
+        or when :class:`.SmartBan` blames it.
+        Before a ban, a peer goes on parole if the piece failed, and comes off it if it passed.
+        """
+        banned = self._smart_ban.checked(piece, ok)
+        paroled = not ok
+        parole_changed: list[Addr] = []
+        for addr in piece.senders:
+            # forgotten if it was banned, or we can only know it from connecting to us
+            if (record := self._records.get(addr)) is None:
+                continue
+            if ok:
+                record.trust()
+            elif record.distrust():
+                # returns true if distrust has reached the ban threshold
+                banned.add(addr)
+
+            if addr not in banned and record.on_parole is not paroled:
+                record.on_parole = paroled
+                parole_changed.append(addr)
+
+        if parole_changed:
+            self._call(Event.PAROLE_ENDED if ok else Event.PAROLED, parole_changed)
+        for addr in banned:
+            self._call(Event.BAN, addr, BanReason.BAD_DATA)
+
+    def banned(self, addr: Addr, reason: BanReason) -> None:
+        """
+        A peer was banned by any torrent, so it's forgotten,
+        even while we're connected to it, since the swarm closes that connection
+        """
         record = self._records.get(addr)
         if record is not None:
             self._forget(record)
 
+    def _get_record(self, addr: Addr) -> _PeerRecord | None:
+        """
+        The record of a peer in the swarm, which it has unless it's banned,
+        and its connection is closing. Without one otherwise, it's a bug, which is logged.
+        """
+        record = self._records.get(addr)
+        if record is None and not self.shared.is_banned(addr):
+            self._log.warning("Peer %s has no record! this is almost certainly a bug!", addr)
+        return record
+
     def _add(self, record: _PeerRecord) -> None:
         self._records[record.addr] = record
-        # ensure the rank is fresh when we add it,
-        # as mutating a record and re-adding it is how we re-sort
-        record.rerank()
-        bisect.insort(self._ranked, record, key=attrgetter("rank"))
+        self._ranked.add(record)
 
     def _forget(self, record: _PeerRecord) -> None:
-        # found by the rank it was added with, which it keeps until it's added again
-        # slower in the best case than list.remove(), but much faster than the worst case
-        i = bisect.bisect_left(self._ranked, record.rank, key=attrgetter("rank"))
-        # peers only rank the same by chance, so if it's not the first, it's soon after
-        while self._ranked[i] is not record:
-            i += 1
-        del self._ranked[i]
+        """Forget a peer, ending its parole if it's on it"""
+        self._ranked.remove(record)
         del self._records[record.addr]
+        if record.on_parole:
+            self._call(Event.PAROLE_ENDED, [record.addr])
 
-    def _resort(self, record: _PeerRecord) -> None:
-        """Put a peer in its place again, after what it ranks by has changed"""
-        self._forget(record)
-        self._add(record)
+
+class SmartBan:
+    """
+    Works out who sent bad data, from the pieces that fail their hash check,
+    like libtorrent's smart ban plugin.
+
+    A failed piece with only one sender is that peer's fault. When a failed piece has several,
+    we remember a hash of each block and who sent it. A peer is to blame if it sends
+    the same block again with different data, or if the piece passes later
+    and the block it sent before doesn't match.
+    """
+
+    def __init__(self) -> None:
+        self._failed: dict[Block, dict[Addr, bytes]] = {}
+        """Block -> who sent it in a failed piece -> the hash of what they sent"""
+
+    def checked(self, piece: ReceivedPiece, ok: bool) -> set[Addr]:
+        """
+        Record a piece's hash check, returning the peers to ban, if any.
+
+        Peers are returned in the banned set if:
+        * All blocks were sent by a single peer and ok == False
+        * A peer had previously been part of a failing check,
+          and the data they sent differed from the last time.
+          Regardless of whether the piece is ok now,
+          we know the peer is full of shit and they get banned.
+        """
+        if not ok and len(piece.senders) == 1:
+            return piece.senders
+        banned = set()
+        for begin, (block, sender) in piece.blocks.items():
+            key = Block(piece.index, begin, len(block))
+            if ok:
+                if sent := self._failed.pop(key, None):
+                    digest = hashlib.sha1(block).digest()
+                    banned |= {addr for addr, before in sent.items() if before != digest}
+            else:
+                digest = hashlib.sha1(block).digest()
+                sent = self._failed.setdefault(key, {})
+                if sent.get(sender, digest) != digest:
+                    banned.add(sender)
+                sent[sender] = digest
+        return banned
