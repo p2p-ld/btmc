@@ -15,6 +15,8 @@ and the messages between them.
   open, downloading, checking, or had, and who to tell when that changes. It picks which
   block to ask a peer for next, and lets callers wait for pieces. No I/O, and it knows
   nothing about peers.
+- {class}`.PeerPicker`: every peer the torrent knows of, and how it went connecting to each.
+  It picks which peer to connect to next. No I/O, and it holds no connections.
 - {class}`.Swarm`: the torrent's peers: finding them through trackers, connecting to them,
   asking them for the blocks the picker picks, passing the blocks on,
   and closing connections to peers that get banned.
@@ -31,6 +33,7 @@ and the messages between them.
 
 client
 picker
+peer_picker
 swarm
 shared
 torrent
