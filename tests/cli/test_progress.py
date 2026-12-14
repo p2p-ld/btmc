@@ -33,7 +33,7 @@ async def test_progress(client, seeded):
     # detached, leaving the bar
     assert progress._progress.tasks == [task]
     assert client._callbacks[Event.ADDED] == added_callbacks
-    assert not seeded.swarm._callbacks[Event.CONNECTED]
+    assert seeded.swarm._callbacks[Event.CONNECTED] == [seeded.peer_picker.connected]
     assert seeded.picker._callbacks[Event.PIECES_HAD] == [seeded.swarm._had]
 
 

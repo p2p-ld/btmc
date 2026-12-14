@@ -8,9 +8,11 @@ import pytest
 
 from btmc.logging import BtmcLogger
 from btmc.protocol.events import CallbackMixin, Event, Stateful
+from btmc.protocol.shared import BanReason
 from btmc.types import Addr
 
 ADDR = Addr.parse("10.0.0.1", 1)
+REASON = BanReason.BAD_DATA
 
 type ThingEvent = Literal[Event.BAN, Event.PIECES_HAD]
 
@@ -54,20 +56,20 @@ def test_called_per_event(thing: Thing):
     ban, had = Mock(), Mock()
     thing.add_callback(Event.BAN, ban)
     thing.add_callback(Event.PIECES_HAD, had)
-    thing._call(Event.BAN, ADDR)
-    ban.assert_called_once_with(ADDR)
+    thing._call(Event.BAN, ADDR, REASON)
+    ban.assert_called_once_with(ADDR, REASON)
     had.assert_not_called()
     thing.remove_callback(Event.BAN, ban)
-    thing._call(Event.BAN, ADDR)
-    ban.assert_called_once_with(ADDR)
+    thing._call(Event.BAN, ADDR, REASON)
+    ban.assert_called_once_with(ADDR, REASON)
 
 
 def test_events_by_name(thing: Thing):
     """Events can be given by their names, for code that isn't type checked"""
     ban = Mock()
     thing.add_callback("ban", ban)  # type: ignore[call-overload]
-    thing._call(Event.BAN, ADDR)
-    ban.assert_called_once_with(ADDR)
+    thing._call(Event.BAN, ADDR, REASON)
+    ban.assert_called_once_with(ADDR, REASON)
 
 
 def test_unknown_event(thing: Thing):
@@ -83,8 +85,8 @@ def test_raising_callback_is_logged(thing: Thing, caplog: pytest.LogCaptureFixtu
     after = Mock()
     thing.add_callback(Event.BAN, Mock(side_effect=ValueError("oops")))
     thing.add_callback(Event.BAN, after)
-    thing._call(Event.BAN, ADDR)
-    after.assert_called_once_with(ADDR)
+    thing._call(Event.BAN, ADDR, REASON)
+    after.assert_called_once_with(ADDR, REASON)
     assert "oops" in caplog.text
 
 
@@ -92,13 +94,13 @@ def test_callback_removing_itself(thing: Thing):
     """A callback can remove itself while it's called, and the others are still called"""
     after = Mock()
 
-    def once(addr: Addr) -> None:
+    def once(addr: Addr, reason: BanReason) -> None:
         thing.remove_callback(Event.BAN, once)
 
     thing.add_callback(Event.BAN, once)
     thing.add_callback(Event.BAN, after)
-    thing._call(Event.BAN, ADDR)
-    thing._call(Event.BAN, ADDR)
+    thing._call(Event.BAN, ADDR, REASON)
+    thing._call(Event.BAN, ADDR, REASON)
     assert after.call_count == 2
 
 
