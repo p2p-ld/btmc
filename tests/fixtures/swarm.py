@@ -9,6 +9,7 @@ from torrent_models import Torrent
 
 from btmc import Peer
 from btmc.protocol.messages import AnnounceResponse, Bitfield, BitfieldMessage, Handshake
+from btmc.protocol.peer_picker import PeerPicker
 from btmc.protocol.picker import PiecePicker
 from btmc.protocol.shared import Shared
 from btmc.protocol.swarm import Swarm, SwarmState
@@ -25,15 +26,19 @@ type Connect = Callable[..., Awaitable[tuple[Peer, BufferedByteStream]]]
 
 @pytest.fixture
 async def new_swarm(
-    request: pytest.FixtureRequest, torrent_model: Torrent, shared: Shared
+    request: pytest.FixtureRequest,
+    torrent_model: Torrent,
+    picker: PiecePicker,
+    peer_picker: PeerPicker,
+    shared: Shared,
 ) -> Swarm:
     """
-    A swarm for the torrent, with no trackers, that isn't running yet.
+    A swarm for the torrent, with no trackers, that isn't running yet,
+    fetching the :func:`.picker`'s pieces from the peers the :func:`.peer_picker` picks.
     Parametrize indirectly with a dict of kwargs
     """
     options = {"trackers": [], **getattr(request, "param", {})}
-    picker = PiecePicker(torrent_model.layout, shared.config)
-    return Swarm(torrent_model, picker, shared, **options)
+    return Swarm(torrent_model, picker, peer_picker, shared, **options)
 
 
 @pytest.fixture

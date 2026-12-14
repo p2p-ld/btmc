@@ -2,6 +2,8 @@ from .client import *
 from .config import *
 from .data import *
 from .peer import *
+from .peer_picker import *
+from .picker import *
 from .seeders import *
 from .shared import *
 from .storage import *
