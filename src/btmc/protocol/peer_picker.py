@@ -25,6 +25,7 @@ from btmc.utils import info_hashes, torrent_name
 if TYPE_CHECKING:
     from btmc.protocol.torrent import ReceivedPiece
 
+
 class PeerSource(Flag):
     """
     Where we heard of a peer, which can be several places.
