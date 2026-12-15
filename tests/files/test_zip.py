@@ -7,6 +7,7 @@ import anyio
 import pytest
 
 from btmc import TorrentZip
+from btmc.files import zip as zip_module
 
 from ..fixtures import ZIP_MEMBERS
 
@@ -151,6 +152,30 @@ async def test_overlapping_members():
     with pytest.raises(zipfile.BadZipFile, match="overlaps"):
         await read_member(bytes(data), "a.txt")
     assert await read_member(bytes(data), "b.txt") == CRAFTED_MEMBERS["b.txt"]
+
+
+@pytest.mark.validation
+async def test_compression_without_a_limit():
+    """Members compressed with methods that expand much further than deflate are refused"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_BZIP2) as zf:
+        zf.writestr("a.txt", b"a" * 1000)
+    with pytest.raises(NotImplementedError, match="compression method"):
+        await read_member(buf.getvalue(), "a.txt")
+
+
+@pytest.mark.validation
+def test_long_lines():
+    """
+    Given a longest line, a longer one is refused rather than held in memory,
+    and without one, lines can be any length
+    """
+    content = b"short\n" + b"x" * 11
+    member = io.BytesIO(content)
+    assert zip_module._read_lines(member, 1, 10) == [b"short\n"]
+    with pytest.raises(zipfile.BadZipFile, match="longer than 10 bytes"):
+        zip_module._read_lines(member, 1, 10)
+    assert zip_module._read_lines(io.BytesIO(content), 2, None) == [b"short\n", b"x" * 11]
 
 
 @pytest.mark.parametrize("flag", [1 << 0, 1 << 5, 1 << 6])

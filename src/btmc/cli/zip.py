@@ -57,14 +57,15 @@ def zip_(
                 if not members:
                     for info in zf.infolist():
                         echo(f"{info.file_size:>14,}  {info.filename}")
+                # members are never read into memory, which a crafted one could fill
                 for name in members:
-                    data = await tzip.read(name)
                     if extract is None:
-                        echo(f"{len(data):>14,}  {name}")
+                        await client.fetch(t, tzip.pieces(name))
+                        echo(f"{zf.getinfo(name).file_size:>14,}  {name}")
                     else:
                         out = safe_join(extract, name)
                         out.parent.mkdir(parents=True, exist_ok=True)
-                        out.write_bytes(data)
+                        await tzip.extract(name, out)
                         console.print(f"extracted {name} to {out}", markup=False)
                 # stopping removes the torrent, which would take its bar away
                 progress.detach()
