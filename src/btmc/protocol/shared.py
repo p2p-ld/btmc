@@ -86,7 +86,7 @@ class Shared(CallbackMixin[Never, SharedEvent]):
         """Stop every torrent from connecting to a peer"""
         self._log.warning("banning %s: %s", addr, reason)
         self._banned.add(addr)
-        self._call(Event.BAN, addr)
+        self._call(Event.BAN, addr, reason)
 
     def is_banned(self, addr: Addr) -> bool:
         return addr in self._banned

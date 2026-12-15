@@ -57,25 +57,40 @@ class CloseReason(StrEnum):
     IDLE = "idle"
     BANNED = "banned"
     NEEDED_ELSEWHERE = "connection needed by another torrent"
+    TURNOVER = "cycled out for a better peer"
     OUT_OF_RESOURCES = "out of resources, like file descriptors, to connect"
     STOPPING = "stopping"
     UNHANDLED_ERROR = "something went wrong on our side"
     """The connection stopped running without saying why, from an error nothing handled"""
 
     @property
-    def penalize(self) -> bool:
-        """Whether it's the peer's fault, so we wait longer before retrying it"""
-        return self not in (
-            CloseReason.NEEDED_ELSEWHERE,
-            CloseReason.OUT_OF_RESOURCES,
-            CloseReason.STOPPING,
-            CloseReason.UNHANDLED_ERROR,
+    def failed(self) -> bool:
+        """
+        Whether the connection failed in a way that counts against the peer,
+        see :attr:`.SwarmConfig.max_failures`: we couldn't connect, or it broke the protocol.
+        Like libtorrent, timeouts and lost connections don't count.
+        """
+        return self in (
+            CloseReason.CONNECT_FAILED,
+            CloseReason.PROTOCOL_ERROR,
+            CloseReason.MALFORMED_MESSAGE,
         )
 
     @property
-    def ban(self) -> bool:
-        """Whether the peer did something no working client does, so it gets banned"""
-        return self is CloseReason.MALFORMED_MESSAGE
+    def peer_caused(self) -> bool:
+        """
+        Whether the peer ended the connection, by going away, going quiet or breaking
+        the protocol, rather than us choosing to
+        """
+        return self in (
+            CloseReason.CONNECT_FAILED,
+            CloseReason.CONNECTION_LOST,
+            CloseReason.PROTOCOL_ERROR,
+            CloseReason.MALFORMED_MESSAGE,
+            CloseReason.NO_HANDSHAKE,
+            CloseReason.REQUESTS_TIMED_OUT,
+            CloseReason.IDLE,
+        )
 
 
 class PeerState(StrEnum):
@@ -97,7 +112,7 @@ class PeerState(StrEnum):
     """
 
 
-type PeerEvent = Literal[Event.MESSAGE, Event.RELEASED]
+type PeerEvent = Literal[Event.MESSAGE]
 """What callbacks can be added for, apart from states, see :class:`.Event`"""
 
 
@@ -128,6 +143,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         now: when the connection was made, or when we started making it
         connection: an open connection. Without one, :meth:`.run` connects to the peer.
             For a peer that connected to us, use :meth:`.from_incoming`.
+        outgoing: whether we started the connection, rather than the peer
     """
 
     def __init__(
@@ -138,8 +154,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
         shared: Shared,
         now: float,
         connection: BufferedByteStream | None = None,
+        *,
+        outgoing: bool = True,
     ):
         self.addr = addr
+        self.outgoing = outgoing
         self.info_hash = info_hash
         self.shared = shared
         self.config = shared.config
@@ -153,7 +172,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
         self.choked = True
         self.interested = False
         self.requests: set[Block] = set()
-        """outstanding requests we have made"""
+        """
+        outstanding requests we have made. 
+        When the peer chokes us, they're forgotten once the :attr:`.Event.MESSAGE` 
+        callbacks for the ``Choke`` have run.
+        """
         self.received = 0
         """Bytes of blocks received"""
         self.close_reason: CloseReason | None = None
@@ -182,7 +205,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         A peer that connected to us, whose handshake we've read from the connection.
         Raises PeerError if we can't accept the handshake, like when it's our own.
         """
-        peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection)
+        peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection, outgoing=False)
         try:
             peer._receive_handshake(handshake, now)
         except PeerError:
@@ -193,15 +216,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
 
     def __repr__(self) -> str:
         return f"<Peer {self.addr}>"
-
-    @property
-    def closed(self) -> bool:
-        return self.close_reason is not None
-
-    @property
-    def penalize(self) -> bool:
-        """Whether the connection ending counts against the peer when retrying it"""
-        return self.close_reason is not None and self.close_reason.penalize
 
     # ---- the connection ----
 
@@ -215,7 +229,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
         connection = self._connection
         try:
             with anyio.CancelScope() as self._run_scope:
-                if self.closed:
+                # closed before it ran
+                if self.state is PeerState.STOPPING:
                     return
                 self._set_state(PeerState.CONNECTING)
                 self._outgoing, outgoing = anyio.create_memory_object_stream[bytes](math.inf)
@@ -224,6 +239,10 @@ class Peer(Stateful[PeerState, PeerEvent]):
                         Handshake(self.info_hash, self.shared.peer_id).encode()
                     )
                     async with self.shared.connections:
+                        # waiting for a place doesn't count against the time to connect
+                        # and handshake
+                        if self.remote_peer_id is None:
+                            self.received_at = anyio.current_time()
                         if connection is None:
                             with anyio.fail_after(self.config.peers.connect_timeout):
                                 connection = BufferedByteStream(
@@ -240,13 +259,12 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self._log.warning("couldn't connect: %r", e.__cause__)
                 self.close(CloseReason.OUT_OF_RESOURCES)
             else:
-                self._log.exception("Error establishing connection")
+                self._log.debug("couldn't connect: %r", e)
                 self.close(CloseReason.CONNECT_FAILED)
         except anyio.get_cancelled_exc_class():
             self.close(CloseReason.STOPPING)
             raise
         finally:
-            self._set_state(PeerState.STOPPING)
             # every way of ending gives a reason, except an error nothing handled,
             # which goes on to whoever runs the peer
             self.close(CloseReason.UNHANDLED_ERROR)
@@ -264,7 +282,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self._receive_handshake(handshake, anyio.current_time())
             self.connected_at = anyio.current_time()
             self._set_state(PeerState.CONNECTED)
-            while not self.closed:
+            while self.state is PeerState.CONNECTED:
                 length = int.from_bytes(await connection.receive_exactly(4))
                 if length:
                     message_id = (await connection.receive_exactly(1))[0]
@@ -288,14 +306,19 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 msg = self._receive(received, anyio.current_time())
                 if msg is not None:
                     self._call(Event.MESSAGE, self, msg)
+                    if isinstance(msg, Choke):
+                        # FIXME: temporary, until the piece picker tracks outstanding requests.
+                        # A peer throws away our requests when it chokes us,
+                        # so they're forgotten, once the callbacks have given them back.
+                        self.requests.clear()
         except MalformedMessage:
             self._log.exception("Malformed message")
             self.close(CloseReason.MALFORMED_MESSAGE)
         except PeerError:
             self._log.exception("Peer Error!")
             self.close(CloseReason.PROTOCOL_ERROR)
-        except CONNECTION_ERRORS:
-            self._log.exception("Connection Lost!")
+        except CONNECTION_ERRORS as e:
+            self._log.debug("connection lost: %r", e)
             self.close(CloseReason.CONNECTION_LOST)
 
     async def _send_loop(
@@ -305,22 +328,22 @@ class Peer(Stateful[PeerState, PeerEvent]):
         done: anyio.CancelScope,
     ) -> None:
         try:
-            while not self.closed:
+            while self.state is not PeerState.STOPPING:
                 data = KeepAlive().encode()
                 with anyio.move_on_after(self.config.peers.keepalive_interval):
                     data = await outgoing.receive()
                 # drain the rest of the queue
                 # to send it out in fewer larger packets rather than many smaller ones
                 await connection.send(data + self._take_queued(outgoing))
-        except CONNECTION_ERRORS:
-            self._log.exception("Exception in send loop")
+        except CONNECTION_ERRORS as e:
+            self._log.debug("connection lost while sending: %r", e)
             self.close(CloseReason.CONNECTION_LOST)
         finally:
             # the receive loop is waiting for bytes, and won't see the connection closing
             done.cancel()
 
     async def _timeout_loop(self) -> None:
-        while not self.closed:
+        while self.state is not PeerState.STOPPING:
             await anyio.sleep(self.config.peers.timeout_check_interval)
             self._check_timeouts(anyio.current_time())
 
@@ -356,8 +379,6 @@ class Peer(Stateful[PeerState, PeerEvent]):
         match msg:
             case Choke():
                 self.choked = True
-                # a peer throws away our requests when it chokes us
-                self._release_requests()
             case Unchoke():
                 self.choked = False
             case Have(index=index):
@@ -389,7 +410,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 self.requests.add(Block(index, begin, length))
             case Cancel(index=index, begin=begin, length=length):
                 self.requests.discard(Block(index, begin, length))
-        if not self.closed:
+        if self.state in (PeerState.CONNECTING, PeerState.CONNECTED):
             self._outgoing.send_nowait(msg.encode())
 
     def set_interested(self, interested: bool) -> None:
@@ -406,10 +427,10 @@ class Peer(Stateful[PeerState, PeerEvent]):
         Args:
             reason: why
         """
-        if not self.closed:
+        if self.state is not PeerState.STOPPING:
             self._log.debug("closed: %s", reason)
             self.close_reason = reason
-            self._release_requests()
+            self._set_state(PeerState.STOPPING)
             if self._run_scope is not None:
                 self._run_scope.cancel()
 
@@ -430,11 +451,3 @@ class Peer(Stateful[PeerState, PeerEvent]):
             self.close(CloseReason.REQUESTS_TIMED_OUT)
         elif now - self.received_at > self.config.peers.idle_timeout:
             self.close(CloseReason.IDLE)
-
-    def _release_requests(self) -> None:
-        """Forget our pending requests, and hand them to the ``"released"`` callbacks"""
-        if not self.requests:
-            return
-        released = sorted(self.requests)
-        self.requests.clear()
-        self._call(Event.RELEASED, self, released)

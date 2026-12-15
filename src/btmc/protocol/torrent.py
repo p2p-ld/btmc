@@ -22,8 +22,9 @@ from btmc.exceptions import PieceMissing, TorrentErrored, TorrentStopped
 from btmc.logging import init_logger
 from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import Bitfield, Handshake
-from btmc.protocol.picker import PiecePicker
-from btmc.protocol.shared import BanReason, Shared
+from btmc.protocol.peer_picker import PeerPicker
+from btmc.protocol.piece_picker import PiecePicker
+from btmc.protocol.shared import Shared
 from btmc.protocol.swarm import Swarm
 from btmc.storage import PieceStore
 from btmc.types import Addr, AnyAddr, Block, BlockOffset, PieceIndex
@@ -54,10 +55,11 @@ class TorrentHandle(Stateful[TorrentState, Never]):
     One torrent being fetched.
 
     Its :class:`.PiecePicker` keeps the state of every piece: which are wanted, and which
-    we have. Its :class:`.Swarm` fetches the wanted pieces from peers. The torrent keeps
+    we have. Its :class:`.Swarm` fetches the wanted pieces from peers, connecting to the ones
+    its :class:`.PeerPicker` picks. The torrent keeps
     the blocks that arrive until their piece is complete, checks the piece against its hash,
     and writes the good ones to its :class:`.PieceStore`. When a piece fails,
-    its :class:`.SmartBan` works out who sent bad data, and they're banned.
+    its :class:`.PeerPicker` works out who sent bad data, and bans them.
 
     Which pieces we have is saved in a resume file in :attr:`.PathConfig.state_dir`,
     one for each directory the torrent is fetched into.
@@ -97,7 +99,6 @@ class TorrentHandle(Stateful[TorrentState, Never]):
         root_key = hashlib.sha256(os.fsencode(root.resolve())).hexdigest()[:16]
         resume_path = shared.config.paths.state_dir / "resume" / self.name / f"{root_key}.have"
         self.store = PieceStore(root, self.n_pieces, resume_path, shared.files)
-        self.smart_ban = SmartBan()
         self._blocks: dict[PieceIndex, dict[BlockOffset, tuple[bytes, Addr]]] = {}
         """The blocks of pieces being downloaded or waiting to be checked, and who sent them"""
 
@@ -105,7 +106,18 @@ class TorrentHandle(Stateful[TorrentState, Never]):
         """What went wrong, which makes it :attr:`.TorrentState.ERRORED` once it's stopped"""
         self._run_scope = anyio.CancelScope()
         self.picker = PiecePicker(self.layout, shared.config, self.store.load_have())
-        self.swarm = Swarm(torrent, self.picker, shared, trackers=trackers, known_peers=known_peers)
+        self.peer_picker = PeerPicker(torrent, shared)
+        self.peer_picker.add_callback(Event.BAN, shared.ban)
+        self.peer_picker.add_callback(Event.PAROLED, self.picker.paroled)
+        self.peer_picker.add_callback(Event.PAROLE_ENDED, self.picker.parole_ended)
+        self.swarm = Swarm(
+            torrent,
+            self.picker,
+            self.peer_picker,
+            shared,
+            trackers=trackers,
+            known_peers=known_peers,
+        )
         self.swarm.add_callback(Event.BLOCK, self._block_arrived)
         self.info_hashes = self.swarm.info_hashes
 
@@ -173,6 +185,8 @@ class TorrentHandle(Stateful[TorrentState, Never]):
         """
         Check what's on disk if there's no resume file, then fetch what's wanted until stopped.
         """
+        # whichever torrent bans a peer, ours forgets it
+        self.shared.add_callback(Event.BAN, self.peer_picker.banned)
         try:
             with self._run_scope:
                 # FIXME: lazy checking - this should be smarter, recheck when we need to
@@ -194,6 +208,7 @@ class TorrentHandle(Stateful[TorrentState, Never]):
             self._error = e
         finally:
             self._set_state(TorrentState.STOPPING)
+            self.shared.remove_callback(Event.BAN, self.peer_picker.banned)
             self.picker.close()
             await self.swarm.stop()
             self._set_state(TorrentState.STOPPED if self._error is None else TorrentState.ERRORED)
@@ -229,12 +244,15 @@ class TorrentHandle(Stateful[TorrentState, Never]):
         if self.store.any_exist(paths):
             self._log.info("no resume file, checking the data already on disk")
             for index in range(self.n_pieces):
+                if index in self.picker.have:
+                    # all padding
+                    continue
                 piece_range = self.layout.piece_range(index)
                 blocks = await self.store.read_piece(piece_range)
                 if blocks is not None and await anyio.to_thread.run_sync(
                     piece_range.validate_data, blocks, limiter=self.shared.hashing
                 ):
-                    self.picker.found([index])
+                    self.picker.passed(index)
             self._log.info("found %d of %d pieces on disk", self.picker.have.count(), self.n_pieces)
         await self.store.create_resume(self.have)
 
@@ -287,11 +305,10 @@ class TorrentHandle(Stateful[TorrentState, Never]):
 
     def _verified(self, piece: ReceivedPiece, ok: bool) -> None:
         """
-        Record whether a piece passed its check, banning whoever sent bad data
-        before a failed piece is fetched again
+        Record whether a piece passed its check, telling the peer picker first,
+        so whoever it bans for bad data isn't asked for a failed piece again
         """
-        for addr in self.smart_ban.checked(piece, ok):
-            self.shared.ban(addr, BanReason.BAD_DATA)
+        self.peer_picker.checked(piece, ok)
         if ok:
             self.downloaded += sum(len(block) for block in piece.data())
             self.picker.passed(piece.index)
@@ -316,38 +333,3 @@ class ReceivedPiece:
     @property
     def senders(self) -> set[Addr]:
         return {sender for _, sender in self.blocks.values()}
-
-
-class SmartBan:
-    """
-    Works out who sent bad data, from the pieces that fail their hash check,
-    like libtorrent's smart ban plugin.
-
-    A failed piece with only one sender is that peer's fault. When a failed piece has several,
-    we remember a hash of each block and who sent it. A peer is to blame if it sends
-    the same block again with different data, or if the piece passes later
-    and the block it sent before doesn't match.
-    """
-
-    def __init__(self) -> None:
-        self._failed: dict[Block, dict[Addr, bytes]] = {}
-        """Block -> who sent it in a failed piece -> the hash of what they sent"""
-
-    def checked(self, piece: ReceivedPiece, ok: bool) -> set[Addr]:
-        """Record a piece's hash check, returning the peers to blame"""
-        if not ok and len(piece.senders) == 1:
-            return piece.senders
-        blamed = set()
-        for begin, (block, sender) in piece.blocks.items():
-            key = Block(piece.index, begin, len(block))
-            if ok:
-                if sent := self._failed.pop(key, None):
-                    digest = hashlib.sha1(block).digest()
-                    blamed |= {addr for addr, before in sent.items() if before != digest}
-            else:
-                digest = hashlib.sha1(block).digest()
-                sent = self._failed.setdefault(key, {})
-                if sent.get(sender, digest) != digest:
-                    blamed.add(sender)
-                sent[sender] = digest
-        return blamed

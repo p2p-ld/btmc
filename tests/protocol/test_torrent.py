@@ -14,9 +14,12 @@ from torrent_models.types.v2 import V2PieceRange
 from btmc import TorrentHandle
 from btmc.config import TorrentConfig, TrackerConfig
 from btmc.exceptions import TorrentErrored, TorrentStopped
+from btmc.protocol.events import Event
 from btmc.protocol.messages import Bitfield
-from btmc.protocol.picker import PieceState
-from btmc.protocol.torrent import ReceivedPiece, SmartBan, TorrentState
+from btmc.protocol.peer_picker import PeerSource
+from btmc.protocol.piece_picker import PieceState
+from btmc.protocol.shared import BanReason
+from btmc.protocol.torrent import ReceivedPiece, TorrentState
 from btmc.types import Addr, Block
 
 PEER = Addr.parse("10.0.0.1", 1)
@@ -27,7 +30,7 @@ def arrive(t: TorrentHandle, index: int, data: bytes, senders: Sequence[Addr] = 
     """The blocks of a piece arrive, as if ``data`` were sent by ``senders``, a block each"""
     has = Bitfield.full(t.n_pieces)
     for i in range(len(data) // B):
-        block = t.picker.pick(has)
+        block = t.picker.pick(has, PEER)
         assert block is not None and block.piece == index
         sender = senders[i % len(senders)]
         t._block_arrived(block, data[block.begin : block.begin + block.length], sender)
@@ -44,7 +47,7 @@ async def test_wanted_in_the_order_asked(new_torrent):
             await new_torrent.fetch(pieces)
     assert new_torrent.picker.n_wanted == 4
     has = Bitfield.full(new_torrent.n_pieces)
-    picked = [new_torrent.picker.pick(has) for _ in range(8)]
+    picked = [new_torrent.picker.pick(has, PEER) for _ in range(8)]
     assert [block.piece for block in picked if block] == [5, 5, 6, 6, 2, 2, 1, 1]
 
 
@@ -117,6 +120,34 @@ async def test_stopping_doesnt_wait_for_trackers(torrent, tracker):
         with pytest.raises(TorrentStopped):
             await torrent.fetch([5])
         assert torrent.state is TorrentState.STOPPING
+
+
+@pytest.mark.bans
+async def test_banned_peers_are_forgotten(torrent):
+    """
+    While it runs, a peer banned by any torrent is forgotten by this one's peer picker,
+    and once it's stopped, it stops hearing about bans
+    """
+    torrent.peer_picker.found([PEER], torrent.info_hashes[0], PeerSource.TRACKER)
+    torrent.shared.ban(PEER, BanReason.BAD_DATA)
+    assert PEER not in torrent.peer_picker._records
+    await torrent.stop()
+    assert torrent.peer_picker.banned not in torrent.shared._callbacks[Event.BAN]
+
+
+@pytest.mark.bans
+async def test_peer_picker_bans_are_shared(torrent):
+    """A peer its peer picker bans is banned for every torrent"""
+    torrent.peer_picker._call(Event.BAN, PEER, BanReason.MALFORMED_MESSAGE)
+    assert torrent.shared.is_banned(PEER)
+
+
+async def test_parole_reaches_the_piece_picker(new_torrent):
+    """the piece picker and the peer picker get wired up correctly for handling parole"""
+    new_torrent.peer_picker._call(Event.PAROLED, [PEER])
+    assert PEER in new_torrent.picker._parole_pieces
+    new_torrent.peer_picker._call(Event.PAROLE_ENDED, [PEER])
+    assert PEER not in new_torrent.picker._parole_pieces
 
 
 async def test_swarm_stopping_stops_the_torrent(torrent):
@@ -283,12 +314,12 @@ async def test_resume_file_for_each_root(new_torrent, torrent_model, test_data, 
 async def test_padding_isnt_fetched(torrent, padded_data):
     """
     Padfiles at the end of a piece aren't asked for, and the piece still passes its check,
-    without the padding being written. A piece that's all padding passes with nothing fetched.
+    without the padding being written. A piece that's all padding is had with nothing fetched.
     """
     torrent.want([0, 1])
     has = Bitfield.full(torrent.n_pieces)
     blocks = [Block(0, 0, B), Block(0, B, 100)]
-    assert [torrent.picker.pick(has) for _ in range(3)] == [*blocks, None]
+    assert [torrent.picker.pick(has, PEER) for _ in range(3)] == [*blocks, None]
     for block in blocks:
         data = padded_data[block.begin : block.begin + block.length]
         torrent._block_arrived(block, data, PEER)
@@ -330,36 +361,24 @@ async def test_bad_block_found_when_the_piece_passes(new_torrent, torrent_model,
     assert not new_torrent.shared.is_banned(OTHER)
 
 
-# ---- smart ban ----
-
-GOOD = b"g" * B
-BAD = b"x" * B
-
-
-def received(*blocks: tuple[bytes, Addr]) -> ReceivedPiece:
-    """Piece 5, made of these blocks, in order"""
-    return ReceivedPiece(5, {i * B: block for i, block in enumerate(blocks)})
-
-
-@pytest.mark.bans
-def test_smart_ban_one_sender():
-    ban = SmartBan()
-    assert ban.checked(received((BAD, PEER), (GOOD, PEER)), ok=False) == {PEER}
-
-
-@pytest.mark.bans
-def test_smart_ban_on_pass():
-    """A peer whose block differs from the one in the piece that passed is to blame"""
-    ban = SmartBan()
-    assert ban.checked(received((BAD, PEER), (GOOD, OTHER)), ok=False) == set()
-    assert ban.checked(received((GOOD, OTHER), (GOOD, OTHER)), ok=True) == {PEER}
-    # and it's forgotten once the piece passes
-    assert ban.checked(received((GOOD, OTHER), (GOOD, OTHER)), ok=True) == set()
-
-
-@pytest.mark.bans
-def test_smart_ban_same_block_changed():
-    """A peer that sends the same block with different data is to blame"""
-    ban = SmartBan()
-    assert ban.checked(received((BAD, PEER), (GOOD, OTHER)), ok=False) == set()
-    assert ban.checked(received((b"y" * B, PEER), (GOOD, OTHER)), ok=False) == {PEER}
+async def test_parole_ends_with_a_piece_that_passes(new_torrent, torrent_model, test_data):
+    """
+    Peers that sent a failed piece together go on parole, and one comes off it,
+    in both pickers, once the piece it fetches alone passes
+    """
+    good = torrent_model.layout.piece_range(5).read(test_data)
+    # running would make it, and passing pieces are saved in it
+    await new_torrent.store.create_resume(new_torrent.have)
+    new_torrent.peer_picker.found([PEER, OTHER], new_torrent.info_hashes[0], PeerSource.TRACKER)
+    new_torrent.want([5])
+    arrive(new_torrent, 5, good[:B] + bytes(B), senders=[PEER, OTHER])
+    await new_torrent._check(ReceivedPiece(5, new_torrent._blocks.pop(5)))
+    assert new_torrent.picker._parole_pieces == {PEER: None, OTHER: None}
+    arrive(new_torrent, 5, good)
+    assert new_torrent.picker._parole_pieces == {PEER: 5, OTHER: None}
+    await new_torrent._check(ReceivedPiece(5, new_torrent._blocks.pop(5)))
+    assert 5 in new_torrent.have
+    assert PEER not in new_torrent.picker._parole_pieces
+    assert not new_torrent.peer_picker._records[PEER].on_parole
+    # and the block the other sent before is found to be the bad one
+    assert new_torrent.shared.is_banned(OTHER)

@@ -1,5 +1,5 @@
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import StrEnum, auto
 from typing import Any, Literal
 
@@ -16,6 +16,7 @@ from btmc.protocol.messages import (
     AnnounceRequest,
     Bitfield,
     BitfieldMessage,
+    Choke,
     Handshake,
     Have,
     PeerMessage,
@@ -24,7 +25,8 @@ from btmc.protocol.messages import (
     Unchoke,
 )
 from btmc.protocol.peer import CloseReason, Peer, PeerState
-from btmc.protocol.picker import PiecePicker
+from btmc.protocol.peer_picker import PeerPicker, PeerSource
+from btmc.protocol.piece_picker import PiecePicker
 from btmc.protocol.shared import BanReason, Shared
 from btmc.protocol.tracker import announce
 from btmc.types import Addr, AnyAddr, Block, DomainAddr, PieceIndex, TrackerUrl
@@ -40,20 +42,18 @@ class SwarmState(StrEnum):
     """Running, so it connects to peers, and takes their connections"""
 
 
-type SwarmEvent = Literal[Event.BLOCK, Event.CONNECTED, Event.DISCONNECTED]
+type SwarmEvent = Literal[
+    Event.BLOCK,
+    Event.CONNECTED,
+    Event.CONNECT_FAILED,
+    Event.DISCONNECTED,
+    Event.PEERS_FOUND,
+]
 """
 What callbacks can be added for, apart from states, see :class:`.Event`.
-A peer that's :attr:`.Event.DISCONNECTED` isn't in :attr:`.Swarm.peers` any more.
+A peer that's :attr:`.Event.DISCONNECTED` or :attr:`.Event.CONNECT_FAILED`
+isn't in :attr:`.Swarm.peers` any more.
 """
-
-
-@dataclass
-class _Candidate:
-    """A peer we could connect to"""
-
-    info_hashes: list[bytes]
-    failures: int = 0
-    retry_at: float = 0
 
 
 class Swarm(Stateful[SwarmState, SwarmEvent]):
@@ -61,6 +61,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     Manages the peers of one torrent
 
     Handles announcing, connecting and creating peers from the listener socket.
+    Which peers to connect to is up to its :class:`.PeerPicker`, which hears about peers
+    through the swarm's events, like anything else listening.
     Distributes wanted blocks and pieces from the :class:`.PiecePicker`,
     and forwards blocks up to the :class:`.TorrentState` for storage and checking.
 
@@ -73,17 +75,20 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     Its tasks, all in one task group until it's stopped:
 
     - one per connection, running the peer, which connects, hands each message that arrives
-      to :meth:`._handle_message` and the requests it won't answer to :meth:`._released`,
-      and closes itself
+      to :meth:`._handle_message`, and closes itself
     - one per tracker and info hash, announcing while anything is wanted
     - one per known peer given as a host name, looking it up
     - a heartbeat, every :attr:`.SwarmConfig.connect_interval`, for what depends on time:
       retrying peers whose backoff has run out, and giving up connections
       other torrents are waiting for
+    - unless :attr:`.SwarmConfig.turnover` is 0, a turnover every
+      :attr:`.SwarmConfig.turnover_interval`, dropping the worst peers for better ones,
+      see :meth:`._turnover`
 
     Args:
         torrent: the torrent
         picker: the torrent's pieces
+        peer_picker: the torrent's peers, and which to connect to
         shared: what this torrent shares with the client's other torrents
         trackers: tracker tiers to use instead of the torrent's own
         known_peers: peers to connect to without asking a tracker
@@ -93,6 +98,7 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self,
         torrent: Torrent[Any],
         picker: PiecePicker,
+        peer_picker: PeerPicker,
         shared: Shared,
         *,
         trackers: list[list[str]] | None = None,
@@ -107,6 +113,11 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self.config = shared.config
         self._log = init_logger("protocol.swarm", self.config, torrent_name(torrent))
         super().__init__(SwarmState.STOPPED, SwarmEvent)
+        self.peer_picker = peer_picker
+        self.add_callback(Event.PEERS_FOUND, peer_picker.found)
+        self.add_callback(Event.CONNECTED, peer_picker.connected)
+        self.add_callback(Event.CONNECT_FAILED, peer_picker.ended)
+        self.add_callback(Event.DISCONNECTED, peer_picker.ended)
         self.n_pieces = torrent.layout.n_pieces
         self.piece_length = torrent.info.piece_length
         self.info_hashes = info_hashes(torrent)
@@ -126,7 +137,6 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self._downloaded = 0
         """Bytes of every block that's arrived, for announces"""
 
-        self._candidates: dict[Addr, _Candidate] = {}
         self._tg: TaskGroup | None = None
         """Where the peers and announces run, while it's running"""
         self._run_scope = anyio.CancelScope()
@@ -140,12 +150,19 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
                     for url in self.trackers:
                         for info_hash in self.info_hashes:
                             self._tg.start_soon(self._announce_loop, url, info_hash)
+                    known = []
                     for addr in self.known_peers:
                         if isinstance(addr, DomainAddr):
-                            self._tg.start_soon(self._resolve_candidate, addr, self.info_hashes)
+                            self._tg.start_soon(
+                                self._resolve_candidate, addr, self.info_hashes, PeerSource.KNOWN
+                            )
                             continue
+                        known.append(addr)
+                    if known:
                         for info_hash in self.info_hashes:
-                            self.add_candidate(addr, info_hash)
+                            self._call(Event.PEERS_FOUND, known, info_hash, PeerSource.KNOWN)
+                    if self.config.swarm.turnover:
+                        self._tg.start_soon(self._turnover_loop)
                     self._connect(anyio.current_time())
                     while True:
                         await anyio.sleep(self.config.swarm.connect_interval)
@@ -177,23 +194,67 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         Take an incoming connection, whose handshake was read already.
         False if we don't want it. Raises PeerError if we can't accept the handshake.
         """
-        if not self._should_connect(addr, incoming=True):
+        # unlike a connection we make, which waits for a place in the client's limit
+        # before it connects, this one is open already, so it needs a place now,
+        # rather than holding an idle connection while it waits
+        if not self._free_places() or self.shared.connections.available_tokens <= 0:
             return False
         now = anyio.current_time()
-        self._start_peer(
-            Peer.from_incoming(addr, handshake, self.n_pieces, self.shared, now, connection)
-        )
+        peer = Peer.from_incoming(addr, handshake, self.n_pieces, self.shared, now, connection)
+        # once the handshake is good, so the peer picker counts only connections that run
+        if not self.peer_picker.accept(addr, handshake.info_hash, self.peers):
+            return False
+        self._start_peer(peer)
         return True
 
     def _heartbeat(self, now: float) -> None:
         self._give_up_connections()
         self._connect(now)
 
+    async def _turnover_loop(self) -> None:
+        while True:
+            await anyio.sleep(self.config.swarm.turnover_interval)
+            try:
+                self._turnover(anyio.current_time())
+            except Exception:
+                self._log.exception("Unhandled exception turning over peers")
+
+    def _turnover(self, now: float) -> None:
+        """
+        Drop the worst peers for better ones, like libtorrent's peer turnover.
+        While the torrent has at least :attr:`.SwarmConfig.turnover_cutoff` of its connections,
+        it drops the :attr:`.SwarmConfig.turnover` share of them, at least one,
+        of the peers that have been connected for :attr:`.SwarmConfig.turnover_grace`,
+        and only as many as there are peers ready to take their places.
+        The places they leave are filled once they've closed.
+        """
+        swarm = self.config.swarm
+        limit = self.config.peers.connections.torrent
+        if limit is None or len(self.peers) < swarm.turnover_cutoff * limit:
+            return
+        droppable = []
+        for peer in self.peers.values():
+            if peer.state is not PeerState.CONNECTED:
+                # connecting peers are not eligible to be dropped
+                continue
+            # shouldn't be possible, but just for safety's sake...
+            assert peer.connected_at is not None, "Peer was CONNECTED without a connected_at time"
+            if now - peer.connected_at >= swarm.turnover_grace:
+                droppable.append(peer)
+
+        n = max(1, int(len(self.peers) * swarm.turnover))
+        # we only want to drop as many peers as there are possible replacements for
+        n = min(n, len(self.peer_picker.pick(now, self.peers, n)))
+        self.peer_picker.update_peers(now, self.peers.values())
+        for peer in self.peer_picker.peers_to_drop(droppable, n):
+            peer.close(CloseReason.TURNOVER)
+
     def _connect(self, now: float) -> None:
-        """Connect to the candidates that are ready, while we want more connections"""
-        for addr, info_hash in self._ready_candidates(now):
-            if self._should_connect(addr, incoming=False):
-                self._start_peer(Peer(addr, info_hash, self.n_pieces, self.shared, now))
+        """Connect to the best peers that are ready, as many as there are free places"""
+        for candidate in self.peer_picker.pick(now, self.peers, self._free_places()):
+            self._start_peer(
+                Peer(candidate.addr, candidate.info_hash, self.n_pieces, self.shared, now)
+            )
 
     def _give_up_connections(self) -> None:
         """If nothing is wanted and other torrents are waiting for a connection, close ours"""
@@ -203,31 +264,10 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     # ---- peers ----
 
-    def add_candidate(self, addr: Addr, info_hash: bytes) -> None:
-        """
-        A peer we could connect to, in the swarm for an info hash,
-        unless it's banned, blocked, at a privileged port we refuse,
-        or new while there are :attr:`.SwarmConfig.max_candidates` already
-        """
-        client = self.config.client
-        if (
-            self.shared.is_banned(addr)
-            or self.shared.is_blocked(addr)
-            or (client.refuse_privileged_ports and addr.port in client.privileged_ports)
-            or (
-                addr not in self._candidates
-                and len(self._candidates) >= self.config.swarm.max_candidates
-            )
-        ):
-            self._log.debug("At max candidates, dropping peer %s", addr)
-            return
-        candidate = self._candidates.setdefault(addr, _Candidate(info_hashes=[]))
-        if info_hash not in candidate.info_hashes:
-            candidate.info_hashes.append(info_hash)
-            candidate.info_hashes.sort(key=self.info_hashes.index)
-
-    async def _resolve_candidate(self, name: DomainAddr, info_hashes: Sequence[bytes]) -> None:
-        """Look up a peer given by host name, and add the address it points to as a candidate"""
+    async def _resolve_candidate(
+        self, name: DomainAddr, info_hashes: Sequence[bytes], source: PeerSource
+    ) -> None:
+        """Look up a peer given by host name, and say we found the address it points to"""
         try:
             async with self.shared.lookups:
                 addr = await name.resolve()
@@ -238,86 +278,38 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
             self._log.exception("Unhandled exception resolving %s", name)
             return
         for info_hash in info_hashes:
-            self.add_candidate(addr, info_hash)
+            self._call(Event.PEERS_FOUND, [addr], info_hash, source)
         self._connect(anyio.current_time())
 
-    def _peer_ended(self, peer: Peer, now: float) -> None:
+    def _peer_ended(self, peer: Peer) -> None:
         """
-        A connection ended: forget it, say so if it had connected,
-        and wait before trying the peer again.
-        The only way a connection leaves the swarm, whatever closed it.
+        A connection ended: forget it, release its outstanding requests,
+        and emit a connection failed/disconnected event.
         """
         del self.peers[peer.addr]
-        if peer.connected_at is not None:
-            self._call(Event.DISCONNECTED, peer)
-        if peer.close_reason is not None and peer.close_reason.ban:
-            self.shared.ban(peer.addr, BanReason.MALFORMED_MESSAGE)
-        candidate = self._candidates.get(peer.addr)
-        if candidate is None:
-            return
-        if peer.close_reason is CloseReason.OUT_OF_RESOURCES:
-            # not the peer's fault, but trying it again at once would fail the same way
-            candidate.retry_at = now + self.config.swarm.retry
-        elif not peer.penalize:
-            return
-        elif peer.received:
-            candidate.failures = 0
-            candidate.retry_at = now + self.config.swarm.retry
+        # FIXME: temporary, until the piece picker tracks outstanding requests itself
+        self.picker.release_blocks(peer)
+        self.picker.disconnected(peer.addr)
+        for other in self.peers.values():
+            self._fill(other)
+        if peer.connected_at is None:
+            self._call(Event.CONNECT_FAILED, peer)
         else:
-            candidate.failures += 1
-            candidate.retry_at = now + self.config.swarm.backoff * 2**candidate.failures
-            if candidate.failures > self.config.swarm.max_failures:
-                del self._candidates[peer.addr]
+            self._call(Event.DISCONNECTED, peer)
 
-    def _ready_candidates(self, now: float) -> list[tuple[Addr, bytes]]:
+    def _free_places(self) -> float:
         """
-        Candidates whose wait after their last connection is over, fewest failures first,
-        then in the order they were found, and the info hash to use with each
+        How many more connections we want: none unless we're running and want pieces,
+        and otherwise as many as the torrent's limit has room for, which might be unlimited
         """
-        ready = sorted(
-            ((addr, c) for addr, c in self._candidates.items() if c.retry_at <= now),
-            key=lambda ready: ready[1].failures,
-        )
-        connect = []
-        for addr, c in ready:
-            # if a peer is in both swarms and fails on one hash, try the other next time
-            connect.append((addr, c.info_hashes[c.failures % len(c.info_hashes)]))
-        return connect
-
-    def _should_connect(self, addr: Addr, *, incoming: bool) -> bool:
-        """
-        Whether to have a connection with a peer.
-
-        Considers:
-        - if we want any pieces
-        - the per-torrent connection limits
-        - per-IP connection limits
-        - whether we are already connected to this address
-        - whether the IP is banned.
-
-        For outgoing connections, we use the client connection limiter as a queue,
-        so we ignore the connection limiter when considering if we should connect.
-        An incoming one is open already, so it needs a place now,
-        and shouldn't hold an idle connection while it waits.
-        So if incoming is ``True``, then we only should only promote the currently-open
-        handshaking connection to a peer connection if we have room for it,
-        otherwise we should drop it.
-        """
-        limit = self.config.peers.connections
-        return (
-            self.state is SwarmState.RUNNING
-            and self.picker.n_wanted > 0
-            and (limit.torrent is None or len(self.peers) < limit.torrent)
-            and (limit.ip is None or sum(a.ip == addr.ip for a in self.peers) < limit.ip)
-            and (not incoming or self.shared.connections.available_tokens > 0)
-            and addr not in self.peers
-            and not self.shared.is_banned(addr)
-        )
+        if self.state is not SwarmState.RUNNING or not self.picker.n_wanted:
+            return 0
+        limit = self.config.peers.connections.torrent
+        return math.inf if limit is None else max(limit - len(self.peers), 0)
 
     def _start_peer(self, peer: Peer) -> None:
         assert self._tg is not None
         peer.add_callback(Event.MESSAGE, self._handle_message)
-        peer.add_callback(Event.RELEASED, self._released)
         peer.add_callback(PeerState.CONNECTED, self._peer_connected)
         self._tg.start_soon(self._run_peer, peer)
         # only once its task exists, which always starts, even if it's canceled first,
@@ -333,7 +325,7 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
             self._log.exception("Unhandled exception connecting to %s", peer.addr)
         finally:
             # the cleanup we do is at the swarm level: bookkeeping on bans, etc.
-            self._peer_ended(peer, anyio.current_time())
+            self._peer_ended(peer)
         # not reached when we're stopping, since run raises the cancellation
         self._connect(anyio.current_time())
 
@@ -341,7 +333,8 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     def _opened(self, pieces: list[PieceIndex]) -> None:
         """
-        Pieces are open to fetch, because they were just wanted or failed their check:
+        Pieces are open to fetch, because they were just wanted, failed their check,
+        or were left half fetched by a peer on parole:
         tell the peers that have any of them we're interested, ask peers for blocks, and connect.
         A failed piece makes room for another to start, so every peer is asked.
         """
@@ -354,35 +347,49 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self._connect(anyio.current_time())
 
     def _had(self, pieces: list[PieceIndex]) -> None:
-        """Pieces passed, making room for others to start, so ask every peer for blocks"""
+        """
+        Pieces passed, so stop being interested in peers with nothing else we want,
+        even ones choking us, like libtorrent. They made room for others to start,
+        so ask every peer for blocks.
+        """
         for peer in self.peers.values():
+            peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
             self._fill(peer)
         self._give_up_connections()
 
-    def _banned(self, addr: Addr) -> None:
-        self._candidates.pop(addr, None)
+    def _banned(self, addr: Addr, reason: BanReason) -> None:
         if (peer := self.peers.get(addr)) is not None:
             peer.close(CloseReason.BANNED)
 
-    def _released(self, peer: Peer, blocks: list[Block]) -> None:
-        """A peer won't send blocks we asked it for, so ask the other peers"""
-        self.picker.release_blocks(blocks)
-        for other in self.peers.values():
-            self._fill(other)
-
     def _peer_connected(self, peer: Peer) -> None:
-        # one connection per peer id, keeping the older one, like libtorrent
-        if any(
-            other is not peer and not other.closed and other.remote_peer_id == peer.remote_peer_id
-            for other in self.peers.values()
-        ):
-            peer.close(CloseReason.DUPLICATE)
-            return
+        assert peer.remote_peer_id is not None, "peer CONNECTED without setting a peer ID"
+        # we only know the peer ID after it connects,
+        # so this filtering for duplicates looks like it comes late,
+        # but this is the first place we can do it.
+        for other in self.peers.values():
+            if (
+                other is peer
+                or other.state is PeerState.STOPPING
+                or other.remote_peer_id != peer.remote_peer_id
+            ):
+                continue
+            # Like libtorrent, the one kept is the one started by
+            # whichever end has the greater peer id, so both ends close the same one
+            keep_outgoing = self.shared.peer_id > peer.remote_peer_id
+            if peer.outgoing == keep_outgoing:
+                other.close(CloseReason.DUPLICATE)
+            else:
+                peer.close(CloseReason.DUPLICATE)
+                return
         self._call(Event.CONNECTED, peer)
 
     def _handle_message(self, peer: Peer, msg: PeerMessage) -> None:
         """Handle a message from a peer. A piece this completes goes on the queue to be checked."""
         match msg:
+            case Choke():
+                self.picker.release_blocks(peer)
+                for other in self.peers.values():
+                    self._fill(other)
             case Unchoke():
                 self._fill(peer)
             case Have(index=index):
@@ -401,10 +408,10 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
 
     def _fill(self, peer: Peer) -> None:
         """Request blocks until the peer's pipeline is full or it has nothing we want"""
-        if peer.choked or not peer.interested or peer.closed:
+        if peer.choked or not peer.interested or peer.state is not PeerState.CONNECTED:
             return
         while len(peer.requests) < self.config.peers.pipeline_depth:
-            block = self.picker.pick(peer.has)
+            block = self.picker.pick(peer.has, peer.addr)
             if block is None:
                 if not peer.requests:
                     peer.set_interested(self.picker.peer_has_wanted_pieces(peer.has))
@@ -459,11 +466,14 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         self._log.info("%s gave %d peers for %s", url, len(response.peers), info_hash.hex())
         self.announced.add((url, info_hash))
         async with anyio.create_task_group() as tg:
+            found = []
             for addr in response.peers:
                 if isinstance(addr, DomainAddr):
-                    tg.start_soon(self._resolve_candidate, addr, [info_hash])
+                    tg.start_soon(self._resolve_candidate, addr, [info_hash], PeerSource.TRACKER)
                     continue
-                self.add_candidate(addr, info_hash)
+                found.append(addr)
+            if found:
+                self._call(Event.PEERS_FOUND, found, info_hash, PeerSource.TRACKER)
             self._connect(now)
         if response.interval is None:
             return now + self.config.trackers.announce_retry
