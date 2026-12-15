@@ -27,7 +27,7 @@ from btmc.protocol.torrent import TorrentState
 from btmc.types import Addr
 from btmc.utils import info_hashes
 
-from ..fixtures import Stuck
+from ..fixtures import PIECE_LENGTH, Stuck
 
 pytestmark = pytest.mark.libtorrent
 
@@ -214,6 +214,17 @@ async def test_stopping_closes_connections_waiting_for_a_handshake(client):
         await client.stop()
         with anyio.fail_after(1), pytest.raises(anyio.EndOfStream):
             await remote.receive()
+
+
+@pytest.mark.parametrize(
+    "config", [{"torrents": TorrentConfig(max_buffered_bytes=PIECE_LENGTH - 1)}], indirect=True
+)
+@pytest.mark.limits
+async def test_pieces_bigger_than_the_memory_for_them(client, torrent_model):
+    """A torrent whose pieces wouldn't fit in the memory for pieces can't be added"""
+    with pytest.raises(ClientError):
+        client.add(torrent_model, trackers=[])
+    assert client.get(torrent_model.v1_infohash or torrent_model.v2_infohash) is None
 
 
 @pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)

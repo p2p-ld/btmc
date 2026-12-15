@@ -203,14 +203,16 @@ async def test_failed_piece_is_asked_for_again(swarm, connect):
     await assert_sent(remote, Request(5, 0, B), Request(5, B, B))
 
 
-@pytest.mark.parametrize(
-    "config", [{"torrents": TorrentConfig(max_pieces_checking=1)}], indirect=True
-)
+ONE_PIECE_OF_MEMORY = TorrentConfig(max_buffered_bytes=2 * B)
+"""Room in memory for one of the torrent's pieces, of two blocks"""
+
+
+@pytest.mark.parametrize("config", [{"torrents": ONE_PIECE_OF_MEMORY}], indirect=True)
 @pytest.mark.limits
 async def test_peers_are_asked_again_once_a_piece_makes_room(swarm, connect):
     """
-    While the most pieces allowed are waiting for their check, no new piece is asked for,
-    and one passing gets peers asked again
+    While the pieces being fetched or checked fill the memory for pieces, no new piece
+    is asked for, and one passing gets peers asked again
     """
     swarm.picker.want([5])
     peer, remote = await connect(1)
@@ -225,6 +227,32 @@ async def test_peers_are_asked_again_once_a_piece_makes_room(swarm, connect):
     assert not peer.requests
     swarm.picker.passed(5)
     await assert_sent(remote, Request(6, 0, B), Request(6, B, B))
+
+
+@pytest.mark.parametrize("config", [{"torrents": ONE_PIECE_OF_MEMORY}], indirect=True)
+@pytest.mark.limits
+async def test_peers_are_asked_again_once_another_torrent_makes_room(
+    swarm, connect, shared, monkeypatch
+):
+    """
+    The memory for pieces is shared, so room another torrent frees gets peers asked again,
+    at the swarm's next heartbeat, which doesn't look while none of our pieces would fit
+    """
+    # what another torrent's piece holds
+    assert shared.buffered.reserve(2 * B)
+    swarm.picker.want([5])
+    peer, remote = await connect(1)
+    await remote.send(Unchoke().encode())
+    await assert_sent(remote, Interested())
+    await anyio.wait_all_tasks_blocked()
+    assert not peer.requests
+    picks = Mock(wraps=swarm.picker.pick)
+    monkeypatch.setattr(swarm.picker, "pick", picks)
+    swarm._heartbeat(anyio.current_time())
+    picks.assert_not_called()
+    shared.buffered.release(2 * B)
+    swarm._heartbeat(anyio.current_time())
+    await assert_sent(remote, Request(5, 0, B), Request(5, B, B))
 
 
 @pytest.mark.parametrize("config", [{"swarm": SwarmConfig(max_chokes=2)}], indirect=True)

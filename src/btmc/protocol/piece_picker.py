@@ -20,6 +20,7 @@ from btmc.types import Addr, Block, BlockLength, BlockOffset, PieceIndex
 
 if TYPE_CHECKING:
     from btmc.protocol.peer import Peer
+    from btmc.protocol.shared import ByteLimit
 
 DEFAULT_PRIORITY = 1
 
@@ -51,6 +52,8 @@ class _WantedPiece:
 
     priority: int
     state: PieceState = PieceState.OPEN
+    size: int = 0
+    """Once it's started, its bytes without the padfiles at its end, held in memory"""
     blocks: dict[BlockOffset, BlockLength] = field(default_factory=dict)
     """Once it's started"""
     unrequested: dict[BlockOffset, None] = field(default_factory=dict)
@@ -72,9 +75,12 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
     first wanted, and the ones started are finished before new ones are started.
     A piece that fails its hash check keeps its place.
 
-    Complete pieces are held in memory until their hash check is done, so when the checks
-    fall behind, by ``max_checking`` pieces, no new piece is started until they catch up.
-    Callers waiting for room hear about it when a piece is had, or opened again by failing.
+    A piece's blocks are held in memory from when it starts until it's checked and written,
+    and every torrent shares that memory, ``buffered``: a piece counts in full from when
+    it starts, and no piece starts that wouldn't fit. It's freed when the piece passes, fails,
+    is fetched again from the start (see :meth:`.disconnected`), or the picker closes.
+    Nobody is told when room frees: callers ask for blocks again, like when a piece is had
+    or opened, and other torrents find the room when they next ask.
 
     Each block is asked of one peer at a time, and goes back up for grabs
     when it's released with :meth:`.release_blocks`, like when that peer chokes us
@@ -95,16 +101,24 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
 
     Args:
         layout: the torrent's pieces and files
-        config: settings, including :attr:`.TorrentConfig.max_pieces_checking`
+        config: settings
+        buffered: the memory for pieces, shared with the client's other torrents,
+            see :attr:`.Shared.buffered`
         have: the pieces we have already
     """
 
-    def __init__(self, layout: FileLayout[Any], config: Config, have: Bitfield | None = None):
+    def __init__(
+        self,
+        layout: FileLayout[Any],
+        config: Config,
+        buffered: ByteLimit,
+        have: Bitfield | None = None,
+    ):
         self._log = init_logger("protocol.piece_picker", config)
         super().__init__(PickerEvent)
         self.n_pieces = layout.n_pieces
         self._layout = layout
-        self._max_checking = config.torrents.max_pieces_checking
+        self._buffered = buffered
         self.have = Bitfield(self.n_pieces) if have is None else have
         """Pieces that passed their hash check and were written"""
         self._wanted: dict[PieceIndex, _WantedPiece] = {}
@@ -191,11 +205,21 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
                 raise PieceMissing(f"the picker returned before piece {index} was present")
 
     def close(self) -> None:
-        """Stop, so everything waiting, now and later, raises PieceMissing"""
+        """
+        Stop, so everything waiting, now and later, raises PieceMissing,
+        and the memory of the pieces being fetched or checked is freed
+        """
         self._closed = True
         for event in self._done.values():
             event.set()
         self._done.clear()
+        freed = 0
+        for piece in self._wanted.values():
+            if piece.state in (PieceState.DOWNLOADING, PieceState.CHECKING):
+                piece.state = PieceState.OPEN
+                freed += piece.size
+        if freed:
+            self._buffered.release(freed)
 
     # ---- checking ----
 
@@ -208,9 +232,12 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         if index in self.have:
             raise ValueError(f"piece {index} passed already")
         piece = self._wanted.get(index)
+        freed = 0
         if piece is not None:
             if piece.state is PieceState.DOWNLOADING:
                 raise ValueError(f"piece {index} is being fetched, so it can't have passed")
+            if piece.state is PieceState.CHECKING:
+                freed = piece.size
             del self._wanted[index]
             self._wanted_bitfield.discard(index)
             # nothing is wanted any more, so reset the event to wait for the next want
@@ -219,6 +246,8 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         self.have.add(index)
         if (event := self._done.pop(index, None)) is not None:
             event.set()
+        if freed:
+            self._buffered.release(freed)
         self._call(Event.PIECES_HAD, [index])
 
     def failed(self, index: PieceIndex) -> None:
@@ -230,6 +259,7 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         if piece is None or piece.state is not PieceState.CHECKING:
             raise ValueError(f"piece {index} isn't waiting for its hash check")
         piece.state = PieceState.OPEN
+        self._buffered.release(piece.size)
         self._call(Event.PIECES_OPENED, [index])
 
     # ---- parole ----
@@ -250,11 +280,12 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         """
         The next block to ask the peer at ``addr`` for, if it has any we want.
         A peer on parole only fetches whole pieces alone, see the class's docs.
-
-        Limit yielding pieces according to the _max_checking value -
-        applies backpressure to fetching by not requesting more blocks
-        while our hashing queue is full.
+        A new piece only starts if there's room for it in memory, see the class's docs,
+        but pieces already started still give out blocks.
+        Raises RuntimeError once it's closed, since nothing should still be fetching then.
         """
+        if self._closed:
+            raise RuntimeError("the piece picker is closed")
         # handle parole - take a block from our assigned piece if possible
         on_parole = addr in self._parole_pieces
         if (own := self._parole_pieces.get(addr)) is not None:
@@ -267,11 +298,8 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
 
         owned = set(self._parole_pieces.values())
         first_open: tuple[PieceIndex, _WantedPiece] | None = None
-        checking = 0
         for index, piece in self._wanted.items():
             match piece.state:
-                case PieceState.CHECKING:
-                    checking += 1
                 case PieceState.DOWNLOADING if (
                     not on_parole and index not in owned and index in has and piece.unrequested
                 ):
@@ -279,21 +307,25 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
                 case PieceState.OPEN if first_open is None and index in has and index not in owned:
                     first_open = (index, piece)
 
-        # no new piece was found to start
-        # or backpressure - don't start new pieces until we have room to check them.
-        if first_open is None or checking >= self._max_checking:
+        if first_open is None:
             return None
-        # no currently downloading piece was found, start a new piece
+        # no currently downloading piece was found, so start a new piece, if it fits
         index, piece = first_open
-        self._start(index, piece)
+        piece_range = self._layout.piece_range(index)
+        size = piece_range.size - piece_range.padding
+        if not self._buffered.reserve(size):
+            return None
+        self._start(index, piece, size)
         if on_parole:
             self._parole_pieces[addr] = index
         return self._take(index, piece)
 
-    def _start(self, index: PieceIndex, piece: _WantedPiece) -> None:
-        """Split a piece into the blocks to ask for, leaving out the padfiles at its end"""
-        piece_range = self._layout.piece_range(index)
-        size = piece_range.size - piece_range.padding
+    def _start(self, index: PieceIndex, piece: _WantedPiece, size: int) -> None:
+        """
+        Split a piece into the blocks to ask for, its ``size`` bytes without the padfiles
+        at its end
+        """
+        piece.size = size
         piece.blocks = {b: min(BLOCK_SIZE, size - b) for b in range(0, size, BLOCK_SIZE)}
         piece.unrequested = dict.fromkeys(piece.blocks)
         piece.received = set()
@@ -352,4 +384,5 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
         piece = self._wanted.get(index)
         if piece is not None and piece.state is PieceState.DOWNLOADING:
             piece.state = PieceState.OPEN
+            self._buffered.release(piece.size)
             self._call(Event.PIECES_OPENED, [index])
