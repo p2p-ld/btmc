@@ -165,10 +165,11 @@ class TorrentConfig:
     Torrents' files open at once, to read or write pieces, across all torrents.
     More reads and writes wait for one to finish. Defaults to libtorrent's.
     """
-    max_pieces_checking: int = 16
+    max_buffered_bytes: int = 1024**3
     """
-    Pieces per torrent that are complete and waiting for their hash check, held in memory.
-    While this many are, no new piece is started, until the checks catch up.
+    Bytes of pieces held in memory, across all torrents: a piece counts in full from when it's
+    started until it's checked and written, and no piece starts that wouldn't fit.
+    A torrent whose pieces are bigger than this can't be added.
     """
     load_limits: LoadLimits = dataclasses.field(default_factory=LoadLimits.libtorrent)
     """

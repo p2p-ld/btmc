@@ -1,4 +1,5 @@
 import os
+from collections import deque
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -115,25 +116,38 @@ class PieceStore:
             await anyio.to_thread.run_sync(self._write_piece, piece, blocks)
 
     def _write_piece(self, piece: V1PieceRange | V2PieceRange, blocks: list[bytes]) -> None:
-        data = memoryview(b"".join(blocks))
+        # written from the blocks themselves, since joining them would copy the whole piece
         if isinstance(piece, V2PieceRange):
-            self._write_file(piece.full_path, piece.range_start, data)
-        else:
-            pos = 0
-            for f in piece.ranges:
-                n = f.range_end - f.range_start
-                if not f.is_padfile:
-                    self._write_file(f.full_path, f.range_start, data[pos : pos + n])
-                pos += n
+            self._write_file(piece.full_path, piece.range_start, [memoryview(b) for b in blocks])
+            return
+        # blocks and pieces can span across multiple files,
+        # so we collect each file's parts, storing the excess in a deque,
+        # and write them all in one go.
+        rest = deque(memoryview(b) for b in blocks)
+        for f in piece.ranges:
+            n = f.range_end - f.range_start
+            parts = []
+            while n and rest:
+                part = rest.popleft()
+                if len(part) > n:
+                    rest.appendleft(part[n:])
+                    part = part[:n]
+                parts.append(part)
+                n -= len(part)
+            # an empty file in the piece has no parts, and is created all the same
+            if not f.is_padfile:
+                self._write_file(f.full_path, f.range_start, parts)
 
-    def _write_file(self, full_path: str, offset: int, data: memoryview) -> None:
+    def _write_file(self, full_path: str, offset: int, parts: list[memoryview]) -> None:
+        """Write the parts one after another into a file, from ``offset``"""
         path = self.path(full_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            while data:
-                n = os.pwrite(fd, data, offset)
-                data, offset = data[n:], offset + n
+            for data in parts:
+                while data:
+                    n = os.pwrite(fd, data, offset)
+                    data, offset = data[n:], offset + n
         finally:
             os.close(fd)
 

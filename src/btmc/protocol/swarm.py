@@ -210,6 +210,11 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
     def _heartbeat(self, now: float) -> None:
         self._give_up_connections()
         self._connect(now)
+        # other torrents free room in the memory for pieces without telling us, so look for it,
+        # but only once one of our pieces would fit, since refilling every peer isn't cheap
+        if self.shared.buffered.limit - self.shared.buffered.held >= self.piece_length:
+            for peer in self.peers.values():
+                self._fill(peer)
 
     async def _turnover_loop(self) -> None:
         while True:

@@ -105,7 +105,9 @@ class TorrentHandle(Stateful[TorrentState, Never]):
         self._error: Exception | None = None
         """What went wrong, which makes it :attr:`.TorrentState.ERRORED` once it's stopped"""
         self._run_scope = anyio.CancelScope()
-        self.picker = PiecePicker(self.layout, shared.config, self.store.load_have())
+        self.picker = PiecePicker(
+            self.layout, shared.config, shared.buffered, self.store.load_have()
+        )
         self.peer_picker = PeerPicker(torrent, shared)
         self.peer_picker.add_callback(Event.BAN, shared.ban)
         self.peer_picker.add_callback(Event.PAROLED, self.picker.paroled)

@@ -6,20 +6,22 @@ from torrent_models import KiB, Torrent
 from torrent_models.hashing.hybrid import add_padfiles
 from torrent_models.types import FileItem
 
-from btmc.config import Config, TorrentConfig
+from btmc.config import Config
 from btmc.exceptions import PieceMissing
 from btmc.protocol.events import Event
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.peer import Peer
 from btmc.protocol.piece_picker import PiecePicker, PieceState
+from btmc.protocol.shared import ByteLimit
 from btmc.types import Addr, Block
 
 PEER = Addr.parse("10.0.0.1", 1)
 ON_PAROLE = Addr.parse("10.0.0.2", 1)
-
 PIECE_LENGTH = 64 * KiB
 PIECE = 40000
 """The data in each piece before its padding: three blocks, two of 16384 bytes and one of 7232"""
+MEMORY = 1024**3
+"""Plenty of room in memory for pieces"""
 
 
 def padded_torrent_model(files: list[FileItem]) -> Torrent:
@@ -35,8 +37,8 @@ TEN_PIECES = padded_torrent_model([FileItem(path=[str(i)], length=PIECE) for i i
 
 @pytest.fixture
 def picker() -> PiecePicker:
-    """A picker for :data:`.TEN_PIECES`, with room for 10 pieces waiting for their check"""
-    return PiecePicker(TEN_PIECES.layout, Config(torrents=TorrentConfig(max_pieces_checking=10)))
+    """A picker for :data:`.TEN_PIECES`, with plenty of room in memory"""
+    return PiecePicker(TEN_PIECES.layout, Config(), ByteLimit(MEMORY))
 
 
 def test_padding_isnt_asked_for():
@@ -45,9 +47,8 @@ def test_padding_isnt_asked_for():
     and a piece that's all padding is had from the start, so it's never fetched or checked
     """
     a, b = FileItem(path=["a"], length=PIECE), FileItem(path=["b"], length=PIECE)
-    picker = PiecePicker(
-        padded_torrent_model([a, FileItem.padfile(PIECE_LENGTH), b]).layout, Config()
-    )
+    layout = padded_torrent_model([a, FileItem.padfile(PIECE_LENGTH), b]).layout
+    picker = PiecePicker(layout, Config(), ByteLimit(MEMORY))
     assert picker.piece_state(1) is PieceState.HAVE
     opened = []
     picker.add_callback(Event.PIECES_OPENED, opened.extend)
@@ -104,28 +105,58 @@ def test_pieces_of_padding_are_had(files, had):
     """Pieces made entirely of padfiles are had from the start, wherever the padfiles are"""
     n_pieces = -(-sum(f.length for f in files) // PIECE_LENGTH)
     info = {"name": "t", "piece length": PIECE_LENGTH, "pieces": bytes(20 * n_pieces)}
-    picker = PiecePicker(
-        Torrent.model_validate({"info": {**info, "files": files}}).layout, Config()
-    )
+    layout = Torrent.model_validate({"info": {**info, "files": files}}).layout
+    picker = PiecePicker(layout, Config(), ByteLimit(MEMORY))
     assert [index for index in range(n_pieces) if index in picker.have] == had
 
 
 @pytest.mark.limits
-def test_no_new_piece_while_checks_are_behind():
+def test_no_new_piece_without_room():
     """
-    While the most pieces allowed are waiting for their check, no new piece is started,
-    though ones already started are finished, and one passing makes room for another
+    A piece holds room in memory from when it starts, so while the pieces being fetched
+    or checked fill it, no new piece is started, though ones already started are finished,
+    and one passing makes room for another
     """
-    picker = PiecePicker(TEN_PIECES.layout, Config(torrents=TorrentConfig(max_pieces_checking=1)))
+    picker = PiecePicker(TEN_PIECES.layout, Config(), ByteLimit(2 * PIECE))
     picker.want([1, 2, 3])
     assert picker.pick(Bitfield.from_pieces(10, [2]), PEER) == Block(2, 0, 16384)
-    while (block := picker.pick(Bitfield.from_pieces(10, [1]), PEER)) is not None:
-        picker.received(block)
+    for block in [picker.pick(Bitfield.from_pieces(10, [1]), PEER) for _ in range(3)]:
+        assert picker.received(block)
     assert picker.piece_state(1) is PieceState.CHECKING
     assert picker.pick(Bitfield.from_pieces(10, [2]), PEER) == Block(2, 16384, 16384)
     assert picker.pick(Bitfield.from_pieces(10, [3]), PEER) is None
     picker.passed(1)
     assert picker.pick(Bitfield.from_pieces(10, [3]), PEER) == Block(3, 0, 16384)
+
+
+@pytest.mark.limits
+def test_room_is_freed():
+    """
+    A piece's room in memory is freed once it passes, fails, or is fetched again
+    from the start, and closing frees the rest, after which asking for blocks is an error
+    """
+    buffered = ByteLimit(MEMORY)
+    picker = PiecePicker(TEN_PIECES.layout, Config(), buffered)
+    picker.want([1, 2, 3, 4])
+    for index in (1, 2):
+        only = Bitfield.from_pieces(10, [index])
+        for block in [picker.pick(only, PEER) for _ in range(3)]:
+            assert picker.received(block)
+    picker.paroled([ON_PAROLE])
+    assert picker.pick(Bitfield.from_pieces(10, [3]), ON_PAROLE) == Block(3, 0, 16384)
+    assert picker.pick(Bitfield.from_pieces(10, [4]), PEER) == Block(4, 0, 16384)
+    assert buffered.held == 4 * PIECE
+
+    picker.passed(1)
+    assert buffered.held == 3 * PIECE
+    picker.failed(2)
+    assert buffered.held == 2 * PIECE
+    picker.disconnected(ON_PAROLE)
+    assert buffered.held == PIECE
+    picker.close()
+    assert buffered.held == 0
+    with pytest.raises(RuntimeError):
+        picker.pick(Bitfield.full(10), PEER)
 
 
 def test_pieces_in_the_order_first_wanted(picker):
@@ -180,7 +211,8 @@ async def test_wanted_bitfield(picker):
 
 
 def test_pieces_we_have_arent_wanted():
-    picker = PiecePicker(TEN_PIECES.layout, Config(), Bitfield.from_pieces(10, [5]))
+    have = Bitfield.from_pieces(10, [5])
+    picker = PiecePicker(TEN_PIECES.layout, Config(), ByteLimit(MEMORY), have)
     wanted = []
     picker.add_callback(Event.PIECES_OPENED, wanted.append)
     picker.want([5])

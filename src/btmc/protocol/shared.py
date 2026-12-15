@@ -30,6 +30,31 @@ type SharedEvent = Literal[Event.BAN]
 """What callbacks can be added for, see :class:`.Event`"""
 
 
+class ByteLimit:
+    """
+    Bytes held of something, up to a limit, taken a whole amount at a time.
+    Taking never waits, so whoever is turned away tries again later.
+
+    Args:
+        limit: the most bytes that can be held at once
+    """
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.held = 0
+
+    def reserve(self, n: int) -> bool:
+        """Hold ``n`` more bytes, if they fit under the limit. Returns whether they did."""
+        if self.held + n > self.limit:
+            return False
+        self.held += n
+        return True
+
+    def release(self, n: int) -> None:
+        """Stop holding ``n`` bytes"""
+        self.held -= n
+
+
 @dataclass
 class _TrackerBackoff:
     """A tracker that isn't answering"""
@@ -42,7 +67,7 @@ class _TrackerBackoff:
 class Shared(CallbackMixin[Never, SharedEvent]):
     """
     What a client's torrents share, and the only way they share anything:
-    who we are, and all our limiters.
+    who we are, and all our limiters, including the memory for pieces.
 
     Args:
         config: settings
@@ -79,6 +104,11 @@ class Shared(CallbackMixin[Never, SharedEvent]):
         """
         self.files = anyio.CapacityLimiter(config.torrents.max_open_files)
         """Torrents' files open at once, across all torrents, see :class:`.PieceStore`"""
+        self.buffered = ByteLimit(config.torrents.max_buffered_bytes)
+        """
+        Memory for the pieces being fetched or checked, across all torrents,
+        see :class:`.PiecePicker`
+        """
         self._banned: set[Addr] = set()
         self._tracker_backoffs: dict[str, _TrackerBackoff] = {}
         self._log = init_logger("protocol.shared", config)

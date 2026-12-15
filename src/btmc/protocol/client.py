@@ -219,6 +219,9 @@ class Client(Stateful[ClientState, ClientEvent]):
                 in the config's :attr:`.PathConfig.download_dir`
             trackers: tracker tiers to use instead of the torrent's own
             known_peers: peers to connect to without asking a tracker. Host names are looked up.
+
+        Raises ClientError if its pieces are bigger than :attr:`.TorrentConfig.max_buffered_bytes`,
+        since none of them could ever be fetched.
         """
         if not self.running:
             raise RuntimeError("the client isn't running")
@@ -226,6 +229,11 @@ class Client(Stateful[ClientState, ClientEvent]):
         existing = self.get(torrent_name(torrent))
         if existing is not None:
             return existing
+        if torrent.info.piece_length > self.config.torrents.max_buffered_bytes:
+            raise ClientError(
+                f"the pieces of {torrent_name(torrent)} are {torrent.info.piece_length} bytes, "
+                "more than torrents.max_buffered_bytes"
+            )
         if root is None:
             root = self.config.paths.download_dir / torrent_name(torrent)
         t = TorrentHandle(torrent, root, self._shared, trackers=trackers, known_peers=known_peers)

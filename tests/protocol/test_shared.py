@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 
 from btmc import Config
-from btmc.config import TrackerConfig
-from btmc.protocol.shared import BanReason, Shared
+from btmc.config import TorrentConfig, TrackerConfig
+from btmc.protocol.shared import BanReason, ByteLimit, Shared
 from btmc.types import Addr
 
 PEER_ID = b"A" * 20
@@ -51,6 +51,25 @@ def test_load_nothing(tmp_path: Path):
     shared = Shared(Config(), PEER_ID)
     shared.load(tmp_path / "state.json")
     assert not shared.is_banned(Addr.parse("10.0.0.1", 1))
+
+
+@pytest.mark.limits
+def test_byte_limit():
+    """Bytes are held while they fit under the limit, a whole amount at a time"""
+    limit = ByteLimit(10)
+    assert limit.reserve(6)
+    assert not limit.reserve(5)
+    assert limit.reserve(4)
+    assert limit.held == 10
+    limit.release(6)
+    assert limit.reserve(6)
+    assert limit.held == 10
+
+
+def test_memory_for_pieces_is_configured():
+    """The memory for pieces is limited to :attr:`.TorrentConfig.max_buffered_bytes`"""
+    shared = Shared(Config(torrents=TorrentConfig(max_buffered_bytes=10)), PEER_ID)
+    assert shared.buffered.limit == 10
 
 
 def test_tracker_backoff():
