@@ -14,9 +14,15 @@ import anyio
 import anyio.to_thread
 
 from btmc.files.zip import TorrentZip
+from btmc.logging import BtmcLogger, init_logger
 
 PAGES = "pages/pages.jsonl"
 EXTRA_PAGES = "pages/extraPages.jsonl"
+MAX_PAGE_RECORD = 64 * 1024 * 1024
+"""
+The longest line of a page file we read, far longer than any page record should be,
+so a crafted page file can't make us hold all of it in memory as one line
+"""
 
 
 class LoadState(IntEnum):
@@ -66,25 +72,38 @@ class TorrentWACZ(TorrentZip):
         The archived pages from ``pages/pages.jsonl``, ``batch_size`` at a time.
         If ``extra`` is true, then the ones from ``pages/extraPages.jsonl`` after them.
 
-        Skips page files the WACZ doesn't have.
+        Skips page files the WACZ doesn't have, and logs and skips records that aren't
+        pages we can read. Raises BadZipFile for a record longer than
+        :data:`.MAX_PAGE_RECORD`.
         """
+        log = init_logger("files.wacz", self.client.config, self.path)
         names = await self.namelist()
         for name in (PAGES, EXTRA_PAGES) if extra else (PAGES,):
             if name not in names:
                 continue
             first = True
-            async for lines in self.lines(name, batch_size):
-                pages = await anyio.to_thread.run_sync(_parse_pages, lines, first)
+            async for lines in self.lines(name, batch_size, MAX_PAGE_RECORD):
+                pages = await anyio.to_thread.run_sync(_parse_pages, lines, first, log)
                 first = False
                 if pages:
                     yield pages
 
 
-def _parse_pages(lines: list[bytes], first: bool) -> list[Page]:
-    records = [json.loads(line) for line in lines if line.strip()]
-    # the first line of a page file is a header like {"format": "json-pages-1.0", ...}
-    if first and records and "format" in records[0]:
-        records = records[1:]
-    for record in records:
-        record["loadState"] = LoadState(record["loadState"])
-    return records
+def _parse_pages(lines: list[bytes], first: bool, log: BtmcLogger) -> list[Page]:
+    pages: list[Page] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            # the first line of a page file is a header like {"format": "json-pages-1.0", ...}
+            if first and "format" in record:
+                continue
+            record["loadState"] = LoadState(record["loadState"])
+        except (ValueError, KeyError, TypeError) as e:
+            log.warning("skipping a page record we can't read: %r", e)
+            continue
+        finally:
+            first = False
+        pages.append(record)
+    return pages

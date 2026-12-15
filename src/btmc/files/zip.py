@@ -5,7 +5,6 @@ import shutil
 import struct
 import zipfile
 from collections.abc import AsyncIterator
-from itertools import islice
 from pathlib import Path
 
 import anyio
@@ -64,21 +63,30 @@ class TorrentZip:
         return (await self.open()).namelist()
 
     async def read(self, name: str) -> bytes:
-        """Read a member of the zip, fetching only the pieces it's in"""
+        """
+        Read a member of the zip, fetching only the pieces it's in.
+        The whole member is held in memory, up to its declared size: to keep it out of memory,
+        use :meth:`.extract`, :meth:`.lines` or :meth:`.open_member`.
+        """
         await self._fetch_member(name)
         with await self._open_file(name) as file:
             return await anyio.to_thread.run_sync(file.read)
 
-    async def lines(self, name: str, batch_size: int) -> AsyncIterator[list[bytes]]:
+    async def lines(
+        self, name: str, batch_size: int, max_line: int | None = None
+    ) -> AsyncIterator[list[bytes]]:
         """
         Lines of a member of the zip, ``batch_size`` at a time,
         so a big member doesn't have to be in memory all at once.
+        A line with no newline is the rest of the member, so for members whose lines
+        should be short, give ``max_line``, and a longer line raises BadZipFile
+        rather than being held in memory.
 
         Fetches all of the member's pieces to disk first, like :meth:`.read`.
         """
         await self._fetch_member(name)
         with await self._open_file(name) as file:
-            while batch := await anyio.to_thread.run_sync(_read_lines, file, batch_size):
+            while batch := await anyio.to_thread.run_sync(_read_lines, file, batch_size, max_line):
                 yield batch
 
     async def extract(self, name: str, dest: Path) -> None:
@@ -195,12 +203,18 @@ def _member_file(reader: "_BlockingReader", info: zipfile.ZipInfo, end: int) -> 
     Like :meth:`zipfile.ZipFile.open`, but reading through ``reader``, with its checks:
     the member's local header has to have its name, and its data has to end by ``end``,
     where the next member starts, so members can't overlap like they do in zip bombs.
-    Raises BadZipFile if they don't, and NotImplementedError for a member that's encrypted
-    or uses a feature zipfile can't read.
+    Raises BadZipFile if they don't, and NotImplementedError for a member that's encrypted,
+    or uses a feature zipfile can't read, or is compressed with anything but deflate:
+    deflate expands data about a thousand times at most, while bzip2 can expand
+    a few hundred bytes to gigabytes.
     """
     for flag, feature in _UNSUPPORTED_FLAGS.items():
         if info.flag_bits & flag:
             raise NotImplementedError(f"{info.filename} uses {feature}, which isn't supported")
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise NotImplementedError(
+            f"{info.filename} uses compression method {info.compress_type}, which isn't supported"
+        )
     reader.seek(info.header_offset)
     header = reader.read(_LOCAL_HEADER.size)
     if len(header) != _LOCAL_HEADER.size:
@@ -227,9 +241,17 @@ def _copy_to(f: io.BufferedIOBase, dest: Path) -> None:
         shutil.copyfileobj(f, out)
 
 
-def _read_lines(f: io.BufferedIOBase, n: int) -> list[bytes]:
-    """Read in one worker thread call, since iterating the file is what blocks"""
-    return list(islice(f, n))
+def _read_lines(f: io.BufferedIOBase, n: int, max_line: int | None) -> list[bytes]:
+    """
+    Read in one worker thread call, since reading the file is what blocks.
+    Raises BadZipFile for a line longer than ``max_line``, if it's given.
+    """
+    lines: list[bytes] = []
+    while len(lines) < n and (line := f.readline(-1 if max_line is None else max_line + 1)):
+        if max_line is not None and len(line) > max_line:
+            raise zipfile.BadZipFile(f"a line is longer than {max_line} bytes")
+        lines.append(line)
+    return lines
 
 
 def _read_at(f: io.BufferedIOBase, offset: int, size: int) -> bytes:
