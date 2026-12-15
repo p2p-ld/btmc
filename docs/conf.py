@@ -7,6 +7,11 @@
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 import importlib.metadata as metadata
+import sys
+from pathlib import Path
+
+# local extensions
+sys.path.insert(0, str(Path(__file__).parent / "_ext"))
 
 project = "btmc"
 copyright = "2026, sneakers-the-rat"
@@ -26,6 +31,7 @@ extensions = [
     "sphinx_design",
     "myst_parser",
     "sphinx.ext.todo",
+    "btmc_events",
 ]
 
 # importing mfusepy fails without a FUSE library, which docs builders don't have
