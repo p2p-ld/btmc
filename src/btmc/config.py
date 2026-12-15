@@ -227,6 +227,14 @@ class SwarmConfig:
     """
     turnover_interval: float = 300
     """How often connections are cycled out, like libtorrent's ``peer_turnover_interval``"""
+    max_chokes: float = 10
+    """
+    Chokes and unchokes a peer can send us in quick succession before it's banned,
+    each counting half as much every :attr:`.choke_half_life`. BEP 3's choking algorithm
+    changes who it chokes once every 10 seconds, so an honest peer stays far below this.
+    """
+    choke_half_life: float = 10
+    """How quickly :attr:`.max_chokes` forgets the chokes and unchokes a peer sent before"""
 
 
 @dataclass
@@ -248,6 +256,16 @@ class PeerConfig:
     """
     The longest message of an extension we don't speak that we skip, in bytes.
     A longer one closes the connection, like libtorrent's limit on every message.
+    """
+    max_wasted_bytes: int = 1024 * 1024
+    """
+    Bytes a peer can send that we didn't ask for, in blocks we didn't request and messages
+    of extensions we don't speak, before the connection closes
+    """
+    max_requests: int = 300
+    """
+    Requests a peer can send before the connection closes, like libtorrent's limit while
+    it's choking a peer: we never unchoke, so a peer should never send any
     """
     connections: Connections = dataclasses.field(default_factory=Connections)
     max_lookups: int = 4

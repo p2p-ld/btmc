@@ -227,6 +227,18 @@ async def test_peers_are_asked_again_once_a_piece_makes_room(swarm, connect):
     await assert_sent(remote, Request(6, 0, B), Request(6, B, B))
 
 
+@pytest.mark.parametrize("config", [{"swarm": SwarmConfig(max_chokes=2)}], indirect=True)
+@pytest.mark.bans
+async def test_fibrillating_peers_are_banned(swarm, connect):
+    """A peer that chokes and unchokes us in quick succession is banned, and closed"""
+    swarm.picker.want([5])
+    peer, remote = await connect(1)
+    await remote.send(Unchoke().encode() + Choke().encode() + Unchoke().encode())
+    await peer.wait_state(PeerState.STOPPED)
+    assert peer.close_reason is CloseReason.BANNED
+    assert swarm.shared.is_banned(peer.addr)
+
+
 @pytest.mark.bans
 async def test_banned_peers(swarm, connect, shared):
     """

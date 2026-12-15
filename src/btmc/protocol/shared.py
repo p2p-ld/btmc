@@ -22,6 +22,8 @@ class BanReason(StrEnum):
 
     BAD_DATA = "sent bad data"
     MALFORMED_MESSAGE = "sent a malformed message"
+    UNTRUSTED = "ran out of trust, from what it did wrong"
+    FIBRILLATING = "choked and unchoked us too often"
 
 
 type SharedEvent = Literal[Event.BAN]

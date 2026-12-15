@@ -616,6 +616,69 @@ async def test_not_connecting_on_parole_costs_nothing(peer_picker, make_peer, re
     assert peer_picker._records[PUBLIC].trust_points == before
 
 
+@pytest.mark.parametrize("reason", [CloseReason.WASTED_DATA, CloseReason.TOO_MANY_REQUESTS])
+@pytest.mark.bans
+async def test_offences_cost_trust(peer_picker, make_peer, reason):
+    """
+    A connection closed for sending too much we didn't ask for, or too many requests,
+    costs as much trust as a piece that failed, and counts as a failure
+    """
+    peer_picker.found([PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
+    peer_picker.ended(make_peer(PUBLIC, reason, connected=True))
+    record = peer_picker._records[PUBLIC]
+    assert (record.trust_points, record.failures) == (-2, 1)
+
+
+@pytest.mark.bans
+async def test_offences_on_parole_cost_trust_once(peer_picker, make_peer):
+    """An offence by a peer on parole costs what any offence does, not that plus leaving parole"""
+    peer_picker.found([PUBLIC, OTHER_PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
+    peer_picker.checked(received((GOOD, PUBLIC), (GOOD, OTHER_PUBLIC)), ok=False)
+    before = peer_picker._records[PUBLIC].trust_points
+    peer_picker.ended(make_peer(PUBLIC, CloseReason.WASTED_DATA, connected=True))
+    assert peer_picker._records[PUBLIC].trust_points == before - 2
+
+
+@pytest.mark.bans
+async def test_offences_can_run_out_of_trust(peer_picker, make_peer):
+    """Offending often enough runs a peer's trust out, so it's banned"""
+    peer_picker.found([PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
+    # down to -6 after three
+    for _ in range(3):
+        peer_picker.ended(make_peer(PUBLIC, CloseReason.WASTED_DATA, connected=True))
+    assert not peer_picker.shared.is_banned(PUBLIC)
+    peer_picker.ended(make_peer(PUBLIC, CloseReason.TOO_MANY_REQUESTS, connected=True))
+    assert peer_picker.shared.is_banned(PUBLIC)
+
+
+@pytest.mark.bans
+async def test_fibrillating_gets_a_ban(peer_picker, make_peer, clock):
+    """
+    A peer that chokes and unchokes us in quick succession is banned,
+    and one at the pace of BEP 3's choking, once every 10 seconds, never is
+    """
+    peer_picker.found([PUBLIC, OTHER_PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
+    steady = make_peer(PUBLIC, connected=True)
+    flapping = make_peer(OTHER_PUBLIC, connected=True)
+    for _ in range(100):
+        clock.now += 10
+        peer_picker.choke_message(steady, clock.now)
+    assert not peer_picker.shared.is_banned(PUBLIC)
+    for _ in range(int(peer_picker.config.swarm.max_chokes)):
+        peer_picker.choke_message(flapping, clock.now)
+    assert not peer_picker.shared.is_banned(OTHER_PUBLIC)
+    peer_picker.choke_message(flapping, clock.now)
+    assert peer_picker.shared.is_banned(OTHER_PUBLIC)
+
+
+async def test_our_own_address_is_given_up_at_once(peer_picker, make_peer):
+    """An address that turns out to be our own is never tried again, and isn't banned"""
+    peer_picker.found([PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
+    peer_picker.ended(make_peer(PUBLIC, CloseReason.OURSELVES))
+    assert not peer_picker.pick(anyio.current_time() + 10**9, (), 1)
+    assert not peer_picker.shared.is_banned(PUBLIC)
+
+
 @pytest.mark.bans
 async def test_leaving_parole_can_run_out_of_trust(peer_picker, make_peer):
     """Leaving while on parole often enough runs a peer's trust out, so it's banned"""

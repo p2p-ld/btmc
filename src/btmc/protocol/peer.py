@@ -9,7 +9,7 @@ from anyio.streams.buffered import BufferedByteStream
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from torrent_models.types.v2 import BLOCK_SIZE
 
-from btmc.exceptions import RESOURCE_ERRORS, MalformedMessage, PeerError
+from btmc.exceptions import RESOURCE_ERRORS, ConnectedToOurselves, MalformedMessage, PeerError
 from btmc.logging import init_logger
 from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import (
@@ -51,6 +51,9 @@ class CloseReason(StrEnum):
     CONNECTION_LOST = "connection lost"
     PROTOCOL_ERROR = "broke the protocol"
     MALFORMED_MESSAGE = "sent a malformed message"
+    WASTED_DATA = "sent too much we didn't ask for"
+    TOO_MANY_REQUESTS = "sent too many requests"
+    OURSELVES = "connected to ourselves"
     NO_HANDSHAKE = "no handshake"
     DUPLICATE = "already connected to the same peer"
     REQUESTS_TIMED_OUT = "requests timed out"
@@ -67,13 +70,16 @@ class CloseReason(StrEnum):
     def failed(self) -> bool:
         """
         Whether the connection failed in a way that counts against the peer,
-        see :attr:`.SwarmConfig.max_failures`: we couldn't connect, or it broke the protocol.
-        Like libtorrent, timeouts and lost connections don't count.
+        see :attr:`.SwarmConfig.max_failures`: we couldn't connect, or it broke the protocol,
+        or sent too much we didn't ask for. Like libtorrent, timeouts and lost connections
+        don't count.
         """
         return self in (
             CloseReason.CONNECT_FAILED,
             CloseReason.PROTOCOL_ERROR,
             CloseReason.MALFORMED_MESSAGE,
+            CloseReason.WASTED_DATA,
+            CloseReason.TOO_MANY_REQUESTS,
         )
 
     @property
@@ -87,6 +93,8 @@ class CloseReason(StrEnum):
             CloseReason.CONNECTION_LOST,
             CloseReason.PROTOCOL_ERROR,
             CloseReason.MALFORMED_MESSAGE,
+            CloseReason.WASTED_DATA,
+            CloseReason.TOO_MANY_REQUESTS,
             CloseReason.NO_HANDSHAKE,
             CloseReason.REQUESTS_TIMED_OUT,
             CloseReason.IDLE,
@@ -130,6 +138,11 @@ class Peer(Stateful[PeerState, PeerEvent]):
     A message whose length is wrong for its kind closes the connection before its body is read.
     Messages of extensions we don't speak are skipped, as if they never came,
     unless they're longer than :attr:`.PeerConfig.max_unknown_message_size`.
+    Once those and blocks we didn't ask for add up to more than
+    :attr:`.PeerConfig.max_wasted_bytes`, the connection closes.
+    So does a peer sending more than :attr:`.PeerConfig.max_requests` requests,
+    since we never unchoke, so a peer should never send any.
+    A handshake with our own peer id closes it too, since we connected to ourselves.
 
     It keeps track of the handshake, whether the peer is choking us, whether we told it
     we're interested, which pieces it has, and which of our requests it hasn't answered.
@@ -179,6 +192,9 @@ class Peer(Stateful[PeerState, PeerEvent]):
         """
         self.received = 0
         """Bytes of blocks received"""
+        self._wasted = 0
+        """Bytes of blocks we didn't ask for, and of messages of extensions we don't speak"""
+        self._requests_received = 0
         self.close_reason: CloseReason | None = None
         """Set when the connection should end, or has ended"""
         self.received_at = now
@@ -208,6 +224,9 @@ class Peer(Stateful[PeerState, PeerEvent]):
         peer = cls(addr, handshake.info_hash, n_pieces, shared, now, connection, outgoing=False)
         try:
             peer._receive_handshake(handshake, now)
+        except ConnectedToOurselves:
+            peer.close(CloseReason.OURSELVES)
+            raise
         except PeerError:
             peer._log.exception("Error establishing handshake")
             peer.close(CloseReason.PROTOCOL_ERROR)
@@ -295,6 +314,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
                         # an extension we don't speak: skipped without holding it
                         if length - 1 > self.config.peers.max_unknown_message_size:
                             raise PeerError(f"message {message_id} is too long to skip")
+                        self._waste(length - 1)
                         left = length - 1
                         while left:
                             left -= len(await connection.receive(min(left, BLOCK_SIZE)))
@@ -311,6 +331,9 @@ class Peer(Stateful[PeerState, PeerEvent]):
                         # A peer throws away our requests when it chokes us,
                         # so they're forgotten, once the callbacks have given them back.
                         self.requests.clear()
+        except ConnectedToOurselves:
+            self._log.debug("connected to ourselves")
+            self.close(CloseReason.OURSELVES)
         except MalformedMessage:
             self._log.exception("Malformed message")
             self.close(CloseReason.MALFORMED_MESSAGE)
@@ -365,7 +388,7 @@ class Peer(Stateful[PeerState, PeerEvent]):
         if handshake.info_hash != self.info_hash:
             raise PeerError("peer answered with a different info hash")
         if handshake.peer_id == self.shared.peer_id:
-            raise PeerError("connected to ourselves")
+            raise ConnectedToOurselves("connected to ourselves")
         self.remote_peer_id = handshake.peer_id
 
     def _receive(self, msg: PeerMessage, now: float) -> PeerMessage | None:
@@ -391,12 +414,29 @@ class Peer(Stateful[PeerState, PeerEvent]):
                 # the spec says it comes first, but like libtorrent, we take a later one too
                 self.has = bits.for_pieces(self.has.n)
             case Piece(index=index, begin=begin, block=data):
-                block = Block(index, begin, len(data))
-                if block not in self.requests:
+                try:
+                    self.requests.remove(Block(index, begin, len(data)))
+                    self.received += len(data)
+                except KeyError:
+                    # wasted bytes from a non-requested block
+                    self._waste(len(msg.block))
                     return None
-                self.requests.remove(block)
-                self.received += len(data)
+            case Request():
+                # FIXME: when implementing seeding - right now any connection is invalid,
+                # when seeding, should only increment when requesting a block that we don't have.
+                self._requests_received += 1
+                if self._requests_received > self.config.peers.max_requests:
+                    self.close(CloseReason.TOO_MANY_REQUESTS)
         return msg
+
+    def _waste(self, n: int) -> None:
+        """
+        The peer sent ``n`` bytes we didn't ask for,
+        closing the connection once there are more than :attr:`.PeerConfig.max_wasted_bytes`
+        """
+        self._wasted += n
+        if self._wasted > self.config.peers.max_wasted_bytes:
+            self.close(CloseReason.WASTED_DATA)
 
     def send(self, msg: PeerMessage) -> None:
         if self._outgoing is None:

@@ -50,6 +50,10 @@ class MalformedMessage(PeerError, ValueError):
     """The peer sent a message whose length is wrong for its kind, which no working client does"""
 
 
+class ConnectedToOurselves(PeerError):
+    """The peer's handshake has our own peer id, so the connection is to ourselves"""
+
+
 class TrackerError(BtmcError):
     """The tracker didn't answer, refused, or sent something we can't use"""
 

@@ -6,7 +6,7 @@ import pytest
 
 from btmc import Peer
 from btmc.config import Connections, PeerConfig
-from btmc.exceptions import MalformedMessage, PeerError
+from btmc.exceptions import ConnectedToOurselves, MalformedMessage, PeerError
 from btmc.protocol.events import Event
 from btmc.protocol.messages import (
     Bitfield,
@@ -135,10 +135,9 @@ async def test_closed_before_running(new_peer):
     "data",
     [
         Handshake(bytes(20), THEIR_ID).encode(),
-        Handshake(INFO_HASH, OUR_ID).encode(),
         b"\x13BitTorrent protocox" + THEIR_HANDSHAKE[20:],
     ],
-    ids=["other info hash", "ourselves", "not bittorrent"],
+    ids=["other info hash", "not bittorrent"],
 )
 @pytest.mark.validation
 async def test_protocol_error_ends_run(new_peer, remote, data, caplog):
@@ -147,6 +146,14 @@ async def test_protocol_error_ends_run(new_peer, remote, data, caplog):
     await new_peer.run()
     assert new_peer.close_reason is CloseReason.PROTOCOL_ERROR
     assert any(isinstance(r.exc_info[1], PeerError) for r in caplog.records if r.exc_info)
+
+
+@pytest.mark.validation
+async def test_connected_to_ourselves(new_peer, remote):
+    """A handshake with our own peer id closes the connection, since it's to ourselves"""
+    await remote.send(Handshake(INFO_HASH, OUR_ID).encode())
+    await new_peer.run()
+    assert new_peer.close_reason is CloseReason.OURSELVES
 
 
 @pytest.mark.parametrize(
@@ -268,6 +275,8 @@ def test_what_counts_as_a_failure(reason):
         CloseReason.CONNECT_FAILED,
         CloseReason.PROTOCOL_ERROR,
         CloseReason.MALFORMED_MESSAGE,
+        CloseReason.WASTED_DATA,
+        CloseReason.TOO_MANY_REQUESTS,
     }
     assert reason.failed is (reason in failures)
 
@@ -285,7 +294,7 @@ async def test_not_connected_without_a_handshake(new_peer, remote):
 @pytest.mark.validation
 def test_incoming_from_ourselves(pipe, shared):
     connection, _ = pipe
-    with pytest.raises(PeerError):
+    with pytest.raises(ConnectedToOurselves):
         Peer.from_incoming(ADDR, Handshake(INFO_HASH, OUR_ID), 10, shared, 0, connection)
 
 
@@ -390,6 +399,45 @@ async def test_requests(peer, remote):
     assert received == [Piece(1, 0, b"abc")]
     assert peer.received == 3
     assert peer.requests == {Block(1, 16384, 3)}
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"peers": PeerConfig(max_wasted_bytes=10, max_unknown_message_size=10)}],
+    indirect=True,
+)
+@pytest.mark.parametrize(
+    "waste",
+    [Piece(2, 0, b"x" * 6), Unknown(20, bytes(6))],
+    ids=["block we didn't ask for", "unknown message"],
+)
+@incoming
+@pytest.mark.limits
+async def test_wasted_data(peer, remote, waste):
+    """
+    Blocks we didn't ask for, and messages of extensions we don't speak,
+    close the connection once they're more than max_wasted_bytes
+    """
+    await remote.send(waste.encode())
+    await anyio.wait_all_tasks_blocked()
+    assert peer.state is PeerState.CONNECTED
+    await remote.send(waste.encode())
+    await peer.wait_state(PeerState.STOPPED)
+    assert peer.close_reason is CloseReason.WASTED_DATA
+
+
+@pytest.mark.parametrize("config", [{"peers": PeerConfig(max_requests=2)}], indirect=True)
+@incoming
+@pytest.mark.limits
+async def test_too_many_requests(peer, remote):
+    """We never unchoke, so a peer sending more than max_requests requests is closed"""
+    for _ in range(2):
+        await remote.send(Request(1, 0, 16384).encode())
+    await anyio.wait_all_tasks_blocked()
+    assert peer.state is PeerState.CONNECTED
+    await remote.send(Request(1, 0, 16384).encode())
+    await peer.wait_state(PeerState.STOPPED)
+    assert peer.close_reason is CloseReason.TOO_MANY_REQUESTS
 
 
 @incoming
