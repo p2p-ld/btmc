@@ -24,11 +24,13 @@ DEFAULT_IP_BLOCKLIST = (
     "ff00::/8",
     "240.0.0.0/4",
     "fe80::/10",
+    "169.254.0.0/16",
 )
 """
-Addresses that can't be a peer: unspecified ("this network"), multicast,
-reserved IPv4 (including the broadcast address), and IPv6 link-local, which needs to know
-which interface to use. libtorrent refuses the unspecified and IPv6 link-local addresses too.
+Addresses that can't be a peer or tracker: unspecified ("this network"), multicast,
+reserved IPv4 (including the broadcast address), IPv6 link-local, which needs to know
+which interface to use, and IPv4 link-local.
+libtorrent refuses the unspecified and IPv6 link-local addresses too.
 """
 
 

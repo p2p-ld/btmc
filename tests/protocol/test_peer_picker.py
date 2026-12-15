@@ -478,7 +478,15 @@ async def test_peers_to_drop(peer_picker, make_peer, clock):
 @pytest.mark.network_policy
 async def test_default_blocklist(peer_picker):
     """By default, addresses that can't be peers are blocked"""
-    blocked = ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "fe80::1", "ff02::1"]
+    blocked = [
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "fe80::1",
+        "ff02::1",
+        "169.254.169.254",
+    ]
     addrs = [Addr.parse(ip, 80) for ip in blocked]
     peer_picker.found(addrs, peer_picker.info_hashes[0], PeerSource.TRACKER)
     assert not peer_picker._records
