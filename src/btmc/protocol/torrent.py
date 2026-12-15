@@ -23,7 +23,7 @@ from btmc.logging import init_logger
 from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import Bitfield, Handshake
 from btmc.protocol.peer_picker import PeerPicker
-from btmc.protocol.picker import PiecePicker
+from btmc.protocol.piece_picker import PiecePicker
 from btmc.protocol.shared import Shared
 from btmc.protocol.swarm import Swarm
 from btmc.storage import PieceStore

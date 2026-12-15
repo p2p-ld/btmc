@@ -10,7 +10,7 @@ from torrent_models import Torrent
 from btmc import Peer
 from btmc.protocol.messages import AnnounceResponse, Bitfield, BitfieldMessage, Handshake
 from btmc.protocol.peer_picker import PeerPicker
-from btmc.protocol.picker import PiecePicker
+from btmc.protocol.piece_picker import PiecePicker
 from btmc.protocol.shared import Shared
 from btmc.protocol.swarm import Swarm, SwarmState
 from btmc.protocol.tracker import announce

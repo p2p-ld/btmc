@@ -1,7 +1,7 @@
 import pytest
 from torrent_models import Torrent
 
-from btmc.protocol.picker import PiecePicker
+from btmc.protocol.piece_picker import PiecePicker
 from btmc.protocol.shared import Shared
 
 __all__ = ["picker"]

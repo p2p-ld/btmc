@@ -100,7 +100,7 @@ class PiecePicker(CallbackMixin[Never, PickerEvent]):
     """
 
     def __init__(self, layout: FileLayout[Any], config: Config, have: Bitfield | None = None):
-        self._log = init_logger("protocol.picker", config)
+        self._log = init_logger("protocol.piece_picker", config)
         super().__init__(PickerEvent)
         self.n_pieces = layout.n_pieces
         self._layout = layout

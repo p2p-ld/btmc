@@ -32,8 +32,8 @@ and the messages between them.
 :maxdepth: 1
 
 client
-picker
 peer_picker
+piece_picker
 swarm
 shared
 torrent

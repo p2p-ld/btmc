@@ -11,7 +11,7 @@ from btmc.exceptions import PieceMissing
 from btmc.protocol.events import Event
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.peer import Peer
-from btmc.protocol.picker import PiecePicker, PieceState
+from btmc.protocol.piece_picker import PiecePicker, PieceState
 from btmc.types import Addr, Block
 
 PEER = Addr.parse("10.0.0.1", 1)

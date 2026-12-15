@@ -17,7 +17,7 @@ from btmc.exceptions import TorrentErrored, TorrentStopped
 from btmc.protocol.events import Event
 from btmc.protocol.messages import Bitfield
 from btmc.protocol.peer_picker import PeerSource
-from btmc.protocol.picker import PieceState
+from btmc.protocol.piece_picker import PieceState
 from btmc.protocol.shared import BanReason
 from btmc.protocol.torrent import ReceivedPiece, TorrentState
 from btmc.types import Addr, Block
