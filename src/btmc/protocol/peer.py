@@ -184,6 +184,8 @@ class Peer(Stateful[PeerState, PeerEvent]):
         self.has = Bitfield(n_pieces)
         self.choked = True
         self.interested = False
+        self.interest_changed_at = now
+        """When we last told the peer whether we're interested, or when the connection began"""
         self.requests: set[Block] = set()
         """
         outstanding requests we have made. 
@@ -444,8 +446,10 @@ class Peer(Stateful[PeerState, PeerEvent]):
         match msg:
             case Interested():
                 self.interested = True
+                self.interest_changed_at = anyio.current_time()
             case NotInterested():
                 self.interested = False
+                self.interest_changed_at = anyio.current_time()
             case Request(index=index, begin=begin, length=length):
                 self.requests.add(Block(index, begin, length))
             case Cancel(index=index, begin=begin, length=length):

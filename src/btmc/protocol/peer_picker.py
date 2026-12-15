@@ -133,11 +133,13 @@ class _PeerRecord:
     """When :attr:`.receive_rate` was last worked out"""
     chokes: float = 0
     """
-    Chokes and unchokes it sent us lately, each counting half as much
-    every :attr:`.SwarmConfig.choke_half_life`, see :meth:`.PeerPicker.choke_message`
+    Chokes it sent us lately that didn't answer a change in our interest, each counting half
+    as much every :attr:`.SwarmConfig.choke_half_life`, see :meth:`.update_chokes`
     """
     choke_at: float = 0
-    """When it last sent a choke or an unchoke"""
+    """When it last sent one of those chokes"""
+    unchoked_at: float = 0
+    """When it last unchoked us"""
     tiebreak: float = field(default_factory=random.random)
     """Orders peers that are otherwise as good at random, so a peer can't choose to go first"""
     local: bool = field(init=False)
@@ -187,11 +189,21 @@ class _PeerRecord:
             self.total_received = received
             self.updated_at = now
 
-    def update_chokes(self, now: float, half_life: float) -> None:
+    def update_chokes(
+        self, choked: bool, interest_changed_at: float, now: float, half_life: float
+    ) -> None:
         """
-        Count a choke or an unchoke it just sent, with the ones before counting
-        half as much for every ``half_life`` since the last
+        Count a choke or an unchoke it just sent, with the chokes counted before counting
+        half as much for every ``half_life`` since the last.
+        Only a choke counts, and only if our interest hasn't changed since it last unchoked us:
+        a working client, like libtorrent, chokes and unchokes us straight away
+        when we say whether we're interested.
         """
+        if not choked:
+            self.unchoked_at = now
+            return
+        if interest_changed_at > self.unchoked_at:
+            return
         keep = 0.5 ** ((now - self.choke_at) / half_life)
         self.chokes = keep * self.chokes + 1
         self.choke_at = now
@@ -492,13 +504,16 @@ class PeerPicker(CallbackMixin[Never, PeerPickerEvent]):
 
     def choke_message(self, peer: Peer, now: float) -> None:
         """
-        A peer sent us a choke or an unchoke. One that sends them much faster than BEP 3's
+        A peer sent us a choke or an unchoke. One that chokes us much faster than BEP 3's
         choking, which changes who it chokes once every 10 seconds, is banned:
-        more than :attr:`.SwarmConfig.max_chokes` in quick succession.
+        more than :attr:`.SwarmConfig.max_chokes` in quick succession, not counting
+        chokes that answer a change in our interest, see :meth:`._PeerRecord.update_chokes`.
         """
         if (record := self._get_record(peer.addr)) is None:
             return
-        record.update_chokes(now, self.config.swarm.choke_half_life)
+        record.update_chokes(
+            peer.choked, peer.interest_changed_at, now, self.config.swarm.choke_half_life
+        )
         if record.chokes > self.config.swarm.max_chokes:
             self._call(Event.BAN, peer.addr, BanReason.FIBRILLATING)
 

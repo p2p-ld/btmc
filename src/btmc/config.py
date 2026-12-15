@@ -229,12 +229,13 @@ class SwarmConfig:
     """How often connections are cycled out, like libtorrent's ``peer_turnover_interval``"""
     max_chokes: float = 10
     """
-    Chokes and unchokes a peer can send us in quick succession before it's banned,
-    each counting half as much every :attr:`.choke_half_life`. BEP 3's choking algorithm
-    changes who it chokes once every 10 seconds, so an honest peer stays far below this.
+    Chokes a peer can send us in quick succession before it's banned, each counting half
+    as much every :attr:`.choke_half_life`. Chokes that answer a change in whether we're
+    interested don't count. BEP 3's choking algorithm changes who it chokes once every
+    10 seconds, so an honest peer stays far below this.
     """
     choke_half_life: float = 10
-    """How quickly :attr:`.max_chokes` forgets the chokes and unchokes a peer sent before"""
+    """How quickly :attr:`.max_chokes` forgets the chokes a peer sent before"""
 
 
 @dataclass

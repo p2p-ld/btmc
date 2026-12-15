@@ -654,21 +654,34 @@ async def test_offences_can_run_out_of_trust(peer_picker, make_peer):
 @pytest.mark.bans
 async def test_fibrillating_gets_a_ban(peer_picker, make_peer, clock):
     """
-    A peer that chokes and unchokes us in quick succession is banned,
-    and one at the pace of BEP 3's choking, once every 10 seconds, never is
+    A peer that chokes us again and again soon after unchoking us, while whether we're
+    interested stays the same, is banned. One that chokes and unchokes us as fast, but each
+    time in answer to us saying whether we're interested, like libtorrent, never is,
+    and nor is one at the pace of BEP 3's choking, once every 10 seconds.
     """
-    peer_picker.found([PUBLIC, OTHER_PUBLIC], peer_picker.info_hashes[0], PeerSource.TRACKER)
-    steady = make_peer(PUBLIC, connected=True)
-    flapping = make_peer(OTHER_PUBLIC, connected=True)
+    addrs = [PUBLIC, OTHER_PUBLIC, PRIVATE]
+    peer_picker.found(addrs, peer_picker.info_hashes[0], PeerSource.TRACKER)
+    steady, answering, flapping = [make_peer(addr, connected=True) for addr in addrs]
     for _ in range(100):
-        clock.now += 10
+        clock.now += 5
+        steady.choked = not steady.choked
         peer_picker.choke_message(steady, clock.now)
+    for _ in range(100):
+        clock.now += 0.001
+        answering.interest_changed_at = clock.now
+        clock.now += 0.001
+        answering.choked = not answering.choked
+        peer_picker.choke_message(answering, clock.now)
     assert not peer_picker.shared.is_banned(PUBLIC)
-    for _ in range(int(peer_picker.config.swarm.max_chokes)):
-        peer_picker.choke_message(flapping, clock.now)
     assert not peer_picker.shared.is_banned(OTHER_PUBLIC)
-    peer_picker.choke_message(flapping, clock.now)
-    assert peer_picker.shared.is_banned(OTHER_PUBLIC)
+
+    for _ in range(int(peer_picker.config.swarm.max_chokes) + 1):
+        assert not peer_picker.shared.is_banned(PRIVATE)
+        clock.now += 0.001
+        for choked in (False, True):
+            flapping.choked = choked
+            peer_picker.choke_message(flapping, clock.now)
+    assert peer_picker.shared.is_banned(PRIVATE)
 
 
 async def test_our_own_address_is_given_up_at_once(peer_picker, make_peer):

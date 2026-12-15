@@ -334,10 +334,16 @@ async def test_cant_send_before_running(new_peer):
     assert not new_peer.interested
 
 
-async def test_interest_is_only_sent_when_it_changes(peer, remote):
+async def test_interest_is_only_sent_when_it_changes(peer, remote, clock):
+    """Interest is sent only when it changes, and when it does, the peer records when"""
     assert await remote.receive_exactly(Handshake.LENGTH) == OUR_HANDSHAKE
-    for interested in (True, True, False, False, True):
+    steps = [(True, True), (True, False), (False, True), (False, False), (True, True)]
+    for interested, changes in steps:
+        before = peer.interest_changed_at
+        clock.now += 1
         peer.set_interested(interested)
+        assert (peer.interest_changed_at == clock.now) is changes
+        assert (peer.interest_changed_at == before) is not changes
     interest = Interested().encode() + NotInterested().encode() + Interested().encode()
     assert await remote.receive() == interest
 
