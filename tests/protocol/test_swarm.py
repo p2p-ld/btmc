@@ -4,8 +4,8 @@ and its decisions about connecting and announcing
 """
 
 import itertools
+import math
 import socket
-from ipaddress import ip_network
 from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
@@ -15,7 +15,6 @@ from torrent_models.types.v2 import BLOCK_SIZE as B
 
 from btmc.config import (
     Announces,
-    ClientConfig,
     Connections,
     PeerConfig,
     SwarmConfig,
@@ -29,15 +28,16 @@ from btmc.protocol.messages import (
     Handshake,
     Interested,
     KeepAlive,
+    NotInterested,
     PeerMessage,
     Piece,
     Request,
     Unchoke,
 )
 from btmc.protocol.peer import CloseReason, Peer, PeerState
-from btmc.protocol.picker import PiecePicker
+from btmc.protocol.peer_picker import Candidate, PeerSource
 from btmc.protocol.shared import BanReason
-from btmc.protocol.swarm import Swarm, SwarmState
+from btmc.protocol.swarm import SwarmState
 from btmc.types import Addr, AnyAddr, Block, DomainAddr
 
 announcing = pytest.mark.parametrize("new_swarm", [{"trackers": None}], indirect=True)
@@ -109,6 +109,22 @@ async def test_only_peers_with_new_pieces_are_told(swarm, connect):
     await assert_sent(remote, Interested(), Request(6, 0, B), Request(6, B, B))
 
 
+async def test_interest_follows_wanted_pieces_while_choked(swarm, connect):
+    """
+    Whether we're interested in a peer stays true to whether it has pieces we want,
+    even while it chokes us: once we have every one it has, we tell it we aren't
+    """
+    swarm.picker.want([0, 1])
+    done, done_remote = await connect(1, has=[0])
+    more, _ = await connect(2, has=[0, 1])
+    assert done.choked and more.choked
+    assert done.interested and more.interested
+    swarm.picker.passed(0)
+    assert not done.interested
+    assert more.interested
+    await assert_sent(done_remote, Interested(), NotInterested())
+
+
 async def test_choked_requests_go_to_the_next_peer(swarm, connect):
     swarm.picker.want([5])
     _, remote_a = await connect(1)
@@ -120,6 +136,40 @@ async def test_choked_requests_go_to_the_next_peer(swarm, connect):
     await anyio.wait_all_tasks_blocked()
     assert not b.requests
     await remote_a.send(Choke().encode())
+    await assert_sent(remote_b, Request(5, 0, B), Request(5, B, B))
+
+
+async def test_requests_of_a_peer_that_leaves_go_to_the_next_peer(swarm, connect):
+    swarm.picker.want([5])
+    _, remote_a = await connect(1)
+    _, remote_b = await connect(2)
+    await remote_a.send(Unchoke().encode())
+    await assert_sent(remote_a, Interested(), Request(5, 0, B), Request(5, B, B))
+    await remote_b.send(Unchoke().encode())
+    await assert_sent(remote_b, Interested())
+    await remote_a.aclose()
+    await assert_sent(remote_b, Request(5, 0, B), Request(5, B, B))
+
+
+async def test_parole_piece_waits_for_its_peer_until_it_leaves(swarm, connect):
+    """
+    The piece a peer on parole is fetching alone isn't asked of others when it chokes us,
+    and once it leaves, it's asked for again from the start
+    """
+    swarm.picker.want([5])
+    a, remote_a = await connect(1)
+    b, remote_b = await connect(2)
+    swarm.picker.paroled([a.addr])
+    await remote_a.send(Unchoke().encode())
+    await assert_sent(remote_a, Interested(), Request(5, 0, B), Request(5, B, B))
+    await remote_b.send(Unchoke().encode())
+    await assert_sent(remote_b, Interested())
+    await remote_a.send(Piece(5, 0, bytes(B)).encode() + Choke().encode())
+    await anyio.wait_all_tasks_blocked()
+    # what the torrent does with the block
+    swarm.picker.received(Block(5, 0, B))
+    assert not b.requests
+    await remote_a.aclose()
     await assert_sent(remote_b, Request(5, 0, B), Request(5, B, B))
 
 
@@ -178,30 +228,33 @@ async def test_peers_are_asked_again_once_a_piece_makes_room(swarm, connect):
 
 
 @pytest.mark.bans
-async def test_banned_peers(swarm, connect, shared, torrent_models):
+async def test_banned_peers(swarm, connect, shared):
     """
     A peer banned by any torrent is closed right away and leaves the swarm,
-    and no swarm sharing the ban list connects to it again
+    and the peer picker forgets it, whether we're connected to it or not,
+    so the swarm doesn't connect to it again
     """
-    others = [
-        Swarm(t, PiecePicker(t.layout, shared.config), shared) for t in torrent_models.values()
-    ]
     swarm.picker.want([5])
     peer, _ = await connect(1)
-    for each in [swarm, *others]:
-        each.add_candidate(peer.addr, each.info_hashes[0])
+    unconnected = Addr.parse("10.0.0.9", 1)
+    swarm.peer_picker.found([peer.addr, unconnected], swarm.info_hashes[0], PeerSource.TRACKER)
+    shared.ban(unconnected, BanReason.BAD_DATA)
+    assert unconnected not in swarm.peer_picker._records
     shared.ban(peer.addr, BanReason.BAD_DATA)
     assert peer.close_reason is CloseReason.BANNED
+    assert peer.addr not in swarm.peer_picker._records
     await peer.wait_state(PeerState.STOPPED)
     assert peer.addr not in swarm.peers
-    for each in [swarm, *others]:
-        assert peer.addr not in each._candidates
-        each.add_candidate(peer.addr, each.info_hashes[0])
-        assert peer.addr not in each._candidates
+    swarm.peer_picker.found([peer.addr], swarm.info_hashes[0], PeerSource.TRACKER)
+    assert peer.addr not in swarm.peer_picker._records
 
 
 @pytest.mark.bans
-async def test_malformed_messages_get_a_ban(swarm, connect):
+async def test_malformed_messages_get_a_ban(swarm, connect, caplog):
+    """
+    The peer picker bans a peer that sends a malformed message once its connection ends,
+    which forgets it, without its connection ending being taken for a bug
+    """
     swarm.picker.want([5])
     peer, remote = await connect(1)
     # a choke with a body
@@ -209,6 +262,16 @@ async def test_malformed_messages_get_a_ban(swarm, connect):
     await peer.wait_state(PeerState.STOPPED)
     assert peer.close_reason is CloseReason.MALFORMED_MESSAGE
     assert swarm.shared.is_banned(peer.addr)
+    assert peer.addr not in swarm.peer_picker._records
+    assert "has no record" not in caplog.text
+
+
+@pytest.mark.bans
+async def test_stopped_swarm_doesnt_hear_bans(swarm, shared):
+    """Other torrents can still ban peers after this one stops"""
+    assert swarm._banned in shared._callbacks[Event.BAN]
+    await swarm.stop()
+    assert swarm._banned not in shared._callbacks[Event.BAN]
 
 
 HTTP = "http://tracker.example/announce"
@@ -232,37 +295,192 @@ async def test_trackers(new_swarm, expected):
     assert new_swarm.trackers == expected
 
 
-@pytest.mark.parametrize("incoming", [False, True], ids=["outgoing", "incoming"])
-async def test_no_connections_before_running(new_swarm, incoming):
+async def test_no_connections_before_running(new_swarm):
     new_swarm.picker.want([0])
-    assert not new_swarm._should_connect(Addr.parse("10.0.0.9", 1), incoming=incoming)
+    assert new_swarm.state is not SwarmState.RUNNING
+    assert new_swarm._free_places() == 0
 
 
 @pytest.mark.parametrize(
     "config", [{"peers": PeerConfig(connections=Connections(torrent=2))}], indirect=True
 )
-@pytest.mark.parametrize("incoming", [False, True], ids=["outgoing", "incoming"])
 @pytest.mark.limits
-@pytest.mark.bans
-async def test_should_connect(swarm, connect, incoming):
+async def test_free_places(swarm, connect):
     """
-    We connect with a peer, whichever side starts it, only while wanting pieces,
-    with room for another connection, and if we aren't connected to it already or banned it
+    We want connections, whichever side starts them, only while wanting pieces,
+    as many as the torrent's limit has room for
     """
-    new = Addr.parse("10.0.0.9", 1)
+    assert swarm._free_places() == 0
     swarm.picker.want([0])
-    assert swarm._should_connect(new, incoming=incoming)
+    assert swarm._free_places() == 2
     peer, _ = await connect(1)
-    assert not swarm._should_connect(peer.addr, incoming=incoming)
     await connect(2)
-    assert not swarm._should_connect(new, incoming=incoming)
+    assert swarm._free_places() == 0
     peer.close(CloseReason.STOPPING)
     await peer.wait_state(PeerState.STOPPED)
-    assert swarm._should_connect(new, incoming=incoming)
-    swarm.shared.ban(new, BanReason.BAD_DATA)
-    assert not swarm._should_connect(new, incoming=incoming)
-    swarm.picker.found([0])
-    assert not swarm._should_connect(Addr.parse("10.0.0.10", 1), incoming=incoming)
+    assert swarm._free_places() == 1
+    swarm.picker.passed(0)
+    assert swarm._free_places() == 0
+
+
+@pytest.mark.parametrize(
+    "config", [{"peers": PeerConfig(connections=Connections(torrent=None))}], indirect=True
+)
+@pytest.mark.limits
+async def test_no_torrent_limit(swarm):
+    """Without a limit on the torrent's connections, there's always room for more"""
+    swarm.picker.want([0])
+    assert swarm.state is SwarmState.RUNNING
+    assert swarm._free_places() == math.inf
+
+
+TWO_CONNECTIONS = PeerConfig(connections=Connections(torrent=2))
+"""Room for two connections, so both being connected is enough for turnover"""
+REPLACEMENT = Addr.parse("10.0.0.9", 1)
+
+
+@pytest.mark.parametrize("config", [{"peers": TWO_CONNECTIONS}], indirect=True)
+async def test_turnover(swarm, connect):
+    """
+    Once they've been connected for the grace period, the worst peer is closed
+    for a better one, which doesn't count against it
+    """
+    swarm.picker.want([0])
+    fast, _ = await connect(1)
+    slow, _ = await connect(2)
+    swarm.peer_picker.found([REPLACEMENT], swarm.info_hashes[0], PeerSource.TRACKER)
+    fast.received = 1_000_000
+    swarm._turnover(anyio.current_time() + swarm.config.swarm.turnover_grace)
+    assert slow.close_reason is CloseReason.TURNOVER
+    assert not slow.close_reason.failed
+    assert fast.state is PeerState.CONNECTED
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"peers": PeerConfig(connections=Connections(client=4, torrent=5, ip=None))}],
+    indirect=True,
+)
+async def test_who_turnover_drops(swarm, connect):
+    """
+    The worst peer is dropped, passing over peers still connecting, peers connected for less
+    than the grace period, however low they rank, and peers closing already
+    """
+    swarm.picker.want([0])
+    others = [Addr.parse("10.0.0.9", port) for port in (1, 2)]
+    swarm.peer_picker.found(others, swarm.info_hashes[0], PeerSource.TRACKER)
+    fast, worst, closing, new = [(await connect(port))[0] for port in range(1, 5)]
+    now = anyio.current_time() + 1
+    swarm._connect(now)
+    await anyio.wait_all_tasks_blocked()
+    # the client's connections are all taken, so it waits for one
+    [connecting] = [peer for peer in swarm.peers.values() if peer.addr in others]
+    assert connecting.state is PeerState.CONNECTING
+    for peer in (fast, worst, closing):
+        peer.connected_at = now - swarm.config.swarm.turnover_grace
+    fast.received = 1_000_000
+    worst.received = 1_000
+    closing.close(CloseReason.IDLE)
+    swarm._turnover(now)
+    records = swarm.peer_picker._records
+    # the peers passed over rank lowest, so dropping any of them would be wrong
+    assert records[new.addr].rank < records[worst.addr].rank
+    assert records[closing.addr].rank < records[worst.addr].rank
+    assert worst.close_reason is CloseReason.TURNOVER
+    assert fast.state is new.state is PeerState.CONNECTED
+    assert connecting.state is PeerState.CONNECTING
+
+
+@pytest.mark.parametrize(
+    ("config", "found"),
+    [
+        ({"peers": TWO_CONNECTIONS}, []),
+        ({"peers": PeerConfig(connections=Connections(torrent=3))}, [REPLACEMENT]),
+    ],
+    ids=["nothing to replace them", "room for more"],
+    indirect=["config"],
+)
+async def test_no_turnover(swarm, connect, found):
+    """
+    Nobody is dropped without a peer ready to take their place,
+    or while the torrent has room for more connections.
+    Each case differs from :func:`.test_turnover` in only that.
+    """
+    swarm.picker.want([0])
+    peers = [(await connect(port))[0] for port in (1, 2)]
+    swarm.peer_picker.found(found, swarm.info_hashes[0], PeerSource.TRACKER)
+    peers[0].received = 1_000_000
+    swarm._turnover(anyio.current_time() + swarm.config.swarm.turnover_grace)
+    assert all(peer.state is PeerState.CONNECTED for peer in peers)
+
+
+@pytest.mark.parametrize("config", [{"peers": TWO_CONNECTIONS}], indirect=True)
+async def test_turnover_place_goes_to_the_replacement(swarm, connect, pipe):
+    """
+    Once a dropped peer's connection ends, its place goes straight to the replacement,
+    so a dropped peer that connected to us can't take it back by connecting again
+    """
+    swarm.picker.want([0])
+    fast, _ = await connect(1)
+    slow, _ = await connect(2)
+    # takes the connection but never handshakes, so the replacement keeps its place
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        replacement = Addr.parse("127.0.0.1", listener.getsockname()[1])
+        swarm.peer_picker.found([replacement], swarm.info_hashes[0], PeerSource.TRACKER)
+        fast.received = 1_000_000
+        swarm._turnover(anyio.current_time() + swarm.config.swarm.turnover_grace)
+        await slow.wait_state(PeerState.STOPPED)
+        assert set(swarm.peers) == {fast.addr, replacement}
+        assert swarm._free_places() == 0
+        connection, _ = pipe
+        handshake = Handshake(swarm.info_hashes[0], slow.remote_peer_id)
+        assert not swarm.accept_connection(connection, slow.addr, handshake)
+
+
+INTERVAL = 0.05
+
+
+@pytest.mark.parametrize(
+    ("config", "dropped"),
+    [
+        ({"peers": TWO_CONNECTIONS, "swarm": SwarmConfig(turnover_interval=INTERVAL)}, True),
+        (
+            {
+                "peers": TWO_CONNECTIONS,
+                "swarm": SwarmConfig(turnover_interval=INTERVAL, turnover=0),
+            },
+            False,
+        ),
+    ],
+    ids=["on", "turned off"],
+    indirect=["config"],
+)
+async def test_turnover_interval(swarm, connect, dropped):
+    """A running swarm turns peers over every interval, unless its turnover is 0"""
+    swarm.picker.want([0])
+    fast, _ = await connect(1)
+    slow, _ = await connect(2)
+    swarm.peer_picker.found([REPLACEMENT], swarm.info_hashes[0], PeerSource.TRACKER)
+    fast.received = 1_000_000
+    for peer in (fast, slow):
+        peer.connected_at = anyio.current_time() - swarm.config.swarm.turnover_grace
+    await anyio.sleep(4 * INTERVAL)
+    assert (slow.close_reason is CloseReason.TURNOVER) is dropped
+    assert fast.state is PeerState.CONNECTED
+
+
+@pytest.mark.parametrize(
+    "config", [{"swarm": SwarmConfig(turnover_interval=INTERVAL)}], indirect=True
+)
+async def test_a_failing_turnover_doesnt_stop_the_swarm(swarm, monkeypatch):
+    """A turnover going wrong is logged, and the swarm keeps running and turning over"""
+    turnover = Mock(side_effect=ValueError("oops"))
+    monkeypatch.setattr(swarm, "_turnover", turnover)
+    await anyio.sleep(4 * INTERVAL)
+    assert turnover.call_count >= 2
+    assert swarm.state is SwarmState.RUNNING
 
 
 @pytest.mark.parametrize(
@@ -278,40 +496,51 @@ async def test_incoming_needs_a_place_now(swarm, pipe):
     swarm.picker.want([0])
     addr = Addr.parse("10.0.0.1", 1)
     connection, _ = pipe
+    handshake = Handshake(swarm.info_hashes[0], b"B" * 20)
     async with swarm.shared.connections:
-        assert not swarm._should_connect(addr, incoming=True)
-        assert swarm._should_connect(addr, incoming=False)
-        handshake = Handshake(swarm.info_hashes[0], b"B" * 20)
+        # the *swarm* should have free pieces, but the *client* does not
+        assert swarm._free_places()
         assert not swarm.accept_connection(connection, addr, handshake)
-    assert swarm._should_connect(addr, incoming=True)
-
-
-@pytest.mark.parametrize(
-    "config", [{"peers": PeerConfig(connections=Connections(ip=1))}], indirect=True
-)
-@pytest.mark.parametrize("incoming", [False, True], ids=["outgoing", "incoming"])
-@pytest.mark.limits
-async def test_connections_per_ip(swarm, connect, incoming):
-    """Only so many connections come from one IP address, whatever their ports"""
-    swarm.picker.want([0])
-    await connect(1)
-    assert not swarm._should_connect(Addr.parse("10.0.0.1", 2), incoming=incoming)
-    assert swarm._should_connect(Addr.parse("10.0.0.2", 2), incoming=incoming)
-
-
-@pytest.mark.limits
-async def test_one_connection_per_peer_id(swarm, connect, pipe):
-    """A second connection from a peer we're connected to already closes, and the first stays"""
-    swarm.picker.want([0])
-    first, _ = await connect(1)
-    addr = Addr.parse("10.0.0.2", 1)
-    handshake = Handshake(swarm.info_hashes[0], first.remote_peer_id)
-    connection, _ = pipe
     assert swarm.accept_connection(connection, addr, handshake)
-    second = swarm.peers[addr]
-    await second.wait_state(PeerState.STOPPING)
-    assert second.close_reason is CloseReason.DUPLICATE
-    assert not first.closed
+
+
+@pytest.mark.limits
+@pytest.mark.parametrize("theirs_greater", [False, True], ids=["ours greater", "theirs greater"])
+async def test_one_connection_per_peer_id(swarm, make_pipe, theirs_greater):
+    """
+    Of two connections with the same peer, at different addresses, the one kept is
+    the one started by whichever end has the greater peer id, like libtorrent,
+    so both ends close the same one
+    """
+    swarm.picker.want([0])
+    peer_id = b"\xff" * 20 if theirs_greater else b"\x00" * 20
+    assert (peer_id > swarm.shared.peer_id) is theirs_greater
+    handshake = Handshake(swarm.info_hashes[0], peer_id)
+    # we connect to it
+    connection, remote = make_pipe()
+    now = anyio.current_time()
+    outgoing = Peer(
+        Addr.parse("10.0.0.1", 1),
+        swarm.info_hashes[0],
+        swarm.n_pieces,
+        swarm.shared,
+        now,
+        connection,
+    )
+    swarm.peer_picker.found([outgoing.addr], swarm.info_hashes[0], PeerSource.TRACKER)
+    swarm._start_peer(outgoing)
+    await remote.receive_exactly(Handshake.LENGTH)
+    await remote.send(handshake.encode())
+    await outgoing.wait_state(PeerState.CONNECTED)
+    # and it connects to us
+    connection, _ = make_pipe()
+    addr = Addr.parse("10.0.0.2", 1)
+    assert swarm.accept_connection(connection, addr, handshake)
+    incoming = swarm.peers[addr]
+    await incoming.wait_state(PeerState.CONNECTED, PeerState.STOPPING)
+    kept, closed = (incoming, outgoing) if theirs_greater else (outgoing, incoming)
+    assert closed.close_reason is CloseReason.DUPLICATE
+    assert kept.state is PeerState.CONNECTED
 
 
 @pytest.mark.parametrize("version", ["hybrid"], indirect=True)
@@ -327,8 +556,8 @@ async def test_ready_candidates(swarm):
     v2, v1 = swarm.info_hashes
     backoff = swarm.config.swarm.backoff * 2
     swarm.picker.want([5])
-    swarm.add_candidate(addr, v1)
-    swarm.add_candidate(addr, v2)
+    swarm.peer_picker.found([addr], v1, PeerSource.TRACKER)
+    swarm.peer_picker.found([addr], v2, PeerSource.TRACKER)
     before = anyio.current_time()
     swarm._connect(before)
     assert swarm.peers[addr].info_hash == v2
@@ -337,18 +566,8 @@ async def test_ready_candidates(swarm):
         await anyio.sleep(0.01)
     failed = anyio.current_time()
     assert failed - before < 1
-    assert swarm._ready_candidates(failed + backoff - 1) == []
-    assert swarm._ready_candidates(failed + backoff) == [(addr, v1)]
-
-
-@pytest.mark.parametrize("config", [{"swarm": SwarmConfig(max_candidates=2)}], indirect=True)
-@pytest.mark.limits
-async def test_candidates_are_limited(new_swarm):
-    """While there are max_candidates, new peers are left out"""
-    addrs = [Addr.parse(f"10.0.0.{i}", 80) for i in range(1, 4)]
-    for addr in addrs:
-        new_swarm.add_candidate(addr, new_swarm.info_hashes[0])
-    assert list(new_swarm._candidates) == addrs[:2]
+    assert not swarm.peer_picker.pick(failed + backoff - 1, swarm.peers, 1)
+    assert swarm.peer_picker.pick(failed + backoff, swarm.peers, 1) == [Candidate(addr, v1)]
 
 
 @pytest.mark.parametrize("names", [{"peer.example": "10.0.0.1"}], indirect=True)
@@ -368,9 +587,9 @@ async def test_lookups_are_limited(names, new_swarm):
             await anyio.wait_all_tasks_blocked()
             # we are holding the limiter, so we should not have added a candidate
             assert new_swarm.shared.lookups.statistics().tasks_waiting == 1
-            assert not new_swarm._candidates
+            assert not new_swarm.peer_picker._records
     # after releasing the limiter, we should have added the candidate
-    assert set(new_swarm._candidates) == {Addr.parse("10.0.0.1", 80)}
+    assert set(new_swarm.peer_picker._records) == {Addr.parse("10.0.0.1", 80)}
 
 
 @pytest.mark.limits
@@ -381,14 +600,18 @@ async def test_out_of_files_to_connect(swarm, out_of_files):
     """
     addr = Addr.parse("10.0.0.1", 1)
     swarm.picker.want([5])
-    swarm.add_candidate(addr, swarm.info_hashes[0])
-    swarm._connect(anyio.current_time())
+    retry = swarm.config.swarm.retry
+    swarm.peer_picker.found([addr], swarm.info_hashes[0], PeerSource.TRACKER)
+    before = anyio.current_time()
+    swarm._connect(before)
     while addr in swarm.peers:
         await anyio.sleep(0.01)
     failed = anyio.current_time()
-    candidate = swarm._candidates[addr]
-    assert candidate.failures == 0
-    assert failed - 1 < candidate.retry_at - swarm.config.swarm.retry <= failed
+    assert failed - before < 1
+    assert swarm.peer_picker._records[addr].failures == 0
+    assert not swarm.peer_picker.pick(failed + retry - 1, swarm.peers, 1)
+    [candidate] = swarm.peer_picker.pick(failed + retry, swarm.peers, 1)
+    assert candidate.addr == addr
 
 
 @pytest.mark.parametrize("config", [{"trackers": TrackerConfig(min_interval=0.05)}], indirect=True)
@@ -406,7 +629,7 @@ async def test_announces_while_anything_is_wanted(new_swarm, tracker):
         assert not tracker.swarms_of(peer_id)
         new_swarm.picker.want([5])
         assert await tracker.next_event(peer_id) == (info_hash, "started")
-        new_swarm.picker.found([5])
+        new_swarm.picker.passed(5)
         assert await tracker.next_event(peer_id) == (info_hash, "stopped")
         new_swarm.picker.want([6])
         assert await tracker.next_event(peer_id) == (info_hash, "started")
@@ -477,43 +700,6 @@ async def test_trackers_interval_wins(new_swarm, tracker, asked, waited):
     assert before + waited <= at <= anyio.current_time() + waited
 
 
-@pytest.mark.network_policy
-async def test_default_blocklist(new_swarm):
-    """By default, addresses that can't be peers are blocked"""
-    for blocked in ["0.0.0.0", "224.0.0.1", "255.255.255.255", "::", "fe80::1", "ff02::1"]:
-        new_swarm.add_candidate(Addr.parse(blocked, 80), new_swarm.info_hashes[0])
-    assert not new_swarm._candidates
-
-
-@pytest.mark.parametrize(
-    "config", [{"client": ClientConfig(ip_blocklist=[ip_network("10.0.0.0/8")])}], indirect=True
-)
-@pytest.mark.network_policy
-async def test_configured_blocklist(new_swarm):
-    """The configured blocklist replaces the defaults"""
-    new_swarm.add_candidate(Addr.parse("10.0.0.1", 80), new_swarm.info_hashes[0])
-    new_swarm.add_candidate(Addr.parse("0.0.0.0", 80), new_swarm.info_hashes[0])
-    assert set(new_swarm._candidates) == {Addr.parse("0.0.0.0", 80)}
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        {"client": ClientConfig(refuse_privileged_ports=False)},
-        {"client": ClientConfig(refuse_privileged_ports=True)},
-    ],
-    ids=["allowed", "refused"],
-    indirect=True,
-)
-@pytest.mark.network_policy
-async def test_privileged_ports(new_swarm):
-    """Like libtorrent, peers at privileged ports are only refused when we're told to"""
-    for port in [22, 1023, 1024]:
-        new_swarm.add_candidate(Addr.parse("10.0.0.1", port), new_swarm.info_hashes[0])
-    expected = {1024} if new_swarm.config.client.refuse_privileged_ports else {22, 1023, 1024}
-    assert {addr.port for addr in new_swarm._candidates} == expected
-
-
 @pytest.mark.parametrize(
     "names", [{"peer.example": "10.0.0.1", "blocked.example": "0.0.0.0"}], indirect=True
 )
@@ -529,7 +715,10 @@ async def test_tracker_host_names_are_looked_up(names, new_swarm):
     response = AsyncMock(return_value=AnnounceResponse(60, peers))
     with patch("btmc.protocol.swarm.announce", response):
         await new_swarm._announce("http://tracker.example/announce", new_swarm.info_hashes[0])
-    assert set(new_swarm._candidates) == {Addr.parse("10.0.0.2", 80), Addr.parse("10.0.0.1", 80)}
+    assert set(new_swarm.peer_picker._records) == {
+        Addr.parse("10.0.0.2", 80),
+        Addr.parse("10.0.0.1", 80),
+    }
 
 
 @pytest.mark.parametrize("names", [{"peer.example": "10.0.0.1"}], indirect=True)
@@ -541,7 +730,7 @@ async def test_tracker_host_names_are_looked_up(names, new_swarm):
 async def test_known_host_names_are_looked_up(names, swarm):
     """Known peers become candidates when the swarm runs, for every info hash"""
     await anyio.wait_all_tasks_blocked()
-    candidates = {addr: c.info_hashes for addr, c in swarm._candidates.items()}
+    candidates = {addr: r.info_hashes for addr, r in swarm.peer_picker._records.items()}
     assert candidates == {
         Addr.parse("10.0.0.2", 80): swarm.info_hashes,
         Addr.parse("10.0.0.1", 81): swarm.info_hashes,
@@ -618,7 +807,7 @@ async def test_a_failing_connection_closes_only_itself(swarm, connect, monkeypat
     assert swarm.peers == {fine.addr: fine}
     assert swarm.state is SwarmState.RUNNING
     assert broken.close_reason is CloseReason.UNHANDLED_ERROR
-    assert not broken.penalize
+    assert not broken.close_reason.failed
 
 
 async def test_a_connection_started_as_the_swarm_stops_is_forgotten(swarm):
@@ -628,7 +817,7 @@ async def test_a_connection_started_as_the_swarm_stops_is_forgotten(swarm):
     """
     addr = Addr.parse("10.0.0.1", 80)
     swarm.picker.want([5])
-    swarm.add_candidate(addr, swarm.info_hashes[0])
+    swarm.peer_picker.found([addr], swarm.info_hashes[0], PeerSource.TRACKER)
     swarm._connect(anyio.current_time())
     assert addr in swarm.peers
     # stopping cancels the swarm before the connection's task has had a chance to start
@@ -671,5 +860,5 @@ async def test_a_failing_stopped_announce_doesnt_stop_the_others(
 async def test_a_failing_lookup_drops_only_that_name(names, swarm):
     """Something going wrong looking up one host name drops it, and the others are looked up"""
     await anyio.wait_all_tasks_blocked()
-    assert set(swarm._candidates) == {Addr.parse("10.0.0.1", 80)}
+    assert set(swarm.peer_picker._records) == {Addr.parse("10.0.0.1", 80)}
     assert swarm.state is SwarmState.RUNNING
