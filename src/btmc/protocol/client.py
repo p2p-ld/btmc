@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import ipaddress
 import os
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from enum import StrEnum, auto
+from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -76,6 +78,8 @@ class Client(Stateful[ClientState, ClientEvent]):
         self._by_hash: dict[bytes, TorrentHandle] = {}
         """info hash, see :func:`.wire_hash` -> torrent. Hybrids are in here twice."""
         self._shared: Shared | None = None
+        self._handshaking_per_ip: Counter[IPv4Address | IPv6Address] = Counter()
+        """Incoming connections waiting for their handshake, by IP address"""
         self._tg: TaskGroup | None = None
         self._task: asyncio.Task[None] | None = None
         """The task the client runs in, see :meth:`.start`"""
@@ -333,7 +337,8 @@ class Client(Stateful[ClientState, ClientEvent]):
         Accept a connection, read its handshake, and hand it to its torrent,
         holding a place in :attr:`.Shared.handshaking` from before it's accepted until then.
         Connections from blocked addresses are closed without reading anything,
-        and so are ones that were reset before we got to them.
+        and so are ones that were reset before we got to them, and ones from an address
+        with :attr:`.PeerConfig.max_handshaking_per_ip` already waiting for their handshake.
         """
         assert self._shared is not None
         async with self._shared.handshaking:
@@ -361,8 +366,19 @@ class Client(Stateful[ClientState, ClientEvent]):
                 addr = Addr(ipaddress.ip_address(remote[0]), remote[1])
                 if self._shared.is_blocked(addr):
                     return
-                with anyio.fail_after(self.config.peers.handshake_timeout):
-                    handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
+                if self._handshaking_per_ip[addr.ip] >= self.config.peers.max_handshaking_per_ip:
+                    self._log.debug("too many connections from %s waiting to handshake", addr.ip)
+                    return
+                self._handshaking_per_ip[addr.ip] += 1
+                try:
+                    with anyio.fail_after(self.config.peers.handshake_timeout):
+                        handshake = Handshake.decode(
+                            await connection.receive_exactly(Handshake.LENGTH)
+                        )
+                finally:
+                    self._handshaking_per_ip[addr.ip] -= 1
+                    if not self._handshaking_per_ip[addr.ip]:
+                        del self._handshaking_per_ip[addr.ip]
                 t = self.get(handshake.info_hash)
                 accepted = t is not None and t.accept_connection(connection, addr, handshake)
             except ConnectedToOurselves:
