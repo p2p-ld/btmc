@@ -8,7 +8,14 @@ from anyio.streams.buffered import BufferedByteStream
 from torrent_models import Torrent
 
 from btmc import Peer
-from btmc.protocol.messages import AnnounceResponse, Bitfield, BitfieldMessage, Handshake
+from btmc.protocol.events import Event
+from btmc.protocol.messages import (
+    AnnounceResponse,
+    Bitfield,
+    BitfieldMessage,
+    Handshake,
+    PeerMessage,
+)
 from btmc.protocol.peer_picker import PeerPicker
 from btmc.protocol.piece_picker import PiecePicker
 from btmc.protocol.shared import Shared
@@ -93,13 +100,23 @@ def connect(swarm: Swarm, make_pipe: MakePipe) -> Connect:
         addr = Addr.parse("10.0.0.1", port)
         handshake = Handshake(swarm.info_hashes[0], bytes([port]) * 20)
         assert swarm.accept_connection(connection, addr, handshake)
+        peer = swarm.peers[addr]
+        taken = anyio.Event()
+
+        def took(_: Peer, msg: PeerMessage) -> None:
+            if isinstance(msg, BitfieldMessage):
+                taken.set()
+
+        # added after the swarm's own callback, so it's called once the swarm has handled it
+        peer.add_callback(Event.MESSAGE, took)
         await remote.receive_exactly(Handshake.LENGTH)
         if has is None:
             bits = Bitfield.full(swarm.n_pieces)
         else:
             bits = Bitfield.from_pieces(swarm.n_pieces, has)
         await remote.send(BitfieldMessage(bits).encode())
-        await anyio.wait_all_tasks_blocked()
-        return swarm.peers[addr], remote
+        await taken.wait()
+        peer.remove_callback(Event.MESSAGE, took)
+        return peer, remote
 
     return connect
