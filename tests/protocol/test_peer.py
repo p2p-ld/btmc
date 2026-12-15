@@ -261,6 +261,17 @@ async def test_stopped_says_why(peer, remote):
     assert reasons == [CloseReason.CONNECTION_LOST]
 
 
+@pytest.mark.parametrize("reason", list(CloseReason))
+def test_what_counts_as_a_failure(reason):
+    """Like libtorrent, only not being able to connect, and breaking the protocol, are failures"""
+    failures = {
+        CloseReason.CONNECT_FAILED,
+        CloseReason.PROTOCOL_ERROR,
+        CloseReason.MALFORMED_MESSAGE,
+    }
+    assert reason.failed is (reason in failures)
+
+
 async def test_not_connected_without_a_handshake(new_peer, remote):
     """A peer whose handshake is wrong stops without having connected"""
     connected = Mock()
