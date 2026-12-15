@@ -21,6 +21,7 @@ from btmc.config import ClientConfig, Connections, PathConfig, PeerConfig, Torre
 from btmc.exceptions import ClientError, TorrentErrored, TorrentStopped
 from btmc.protocol.client import ClientState
 from btmc.protocol.messages import Handshake
+from btmc.protocol.peer import CloseReason, Peer
 from btmc.protocol.shared import BanReason
 from btmc.protocol.torrent import TorrentState
 from btmc.types import Addr
@@ -213,6 +214,24 @@ async def test_stopping_closes_connections_waiting_for_a_handshake(client):
         await client.stop()
         with anyio.fail_after(1), pytest.raises(anyio.EndOfStream):
             await remote.receive()
+
+
+@pytest.mark.parametrize("config", [{"client": LISTEN}], indirect=True)
+async def test_connecting_to_ourselves(client, torrent_model):
+    """
+    An address that turns out to be our own, like one a tracker gives back,
+    is given up on after one connection, without being banned
+    """
+    us = Addr.parse("127.0.0.1", client.port)
+    t = client.add(torrent_model, trackers=[], known_peers=[us])
+    failed: list[Peer] = []
+    t.swarm.add_callback(Event.CONNECT_FAILED, failed.append)
+    t.want([0])
+    while not failed:
+        await anyio.sleep(0.01)
+    assert failed[0].close_reason is CloseReason.OURSELVES
+    assert not t.peer_picker.pick(anyio.current_time() + 10**9, (), 1)
+    assert not t.shared.is_banned(us)
 
 
 @pytest.mark.parametrize(

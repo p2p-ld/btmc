@@ -17,7 +17,7 @@ from torrent_models import Torrent
 
 from btmc import system
 from btmc.config import Config
-from btmc.exceptions import RESOURCE_ERRORS, ClientError, PeerError
+from btmc.exceptions import RESOURCE_ERRORS, ClientError, ConnectedToOurselves, PeerError
 from btmc.logging import init_logger
 from btmc.protocol.events import Event, Stateful
 from btmc.protocol.messages import Bitfield, Handshake
@@ -357,6 +357,13 @@ class Client(Stateful[ClientState, ClientEvent]):
                     handshake = Handshake.decode(await connection.receive_exactly(Handshake.LENGTH))
                 t = self.get(handshake.info_hash)
                 accepted = t is not None and t.accept_connection(connection, addr, handshake)
+            except ConnectedToOurselves:
+                # return a handshake to ourselves, so that the outgoing connection recognizes us,
+                # and both ends of the connection close.
+                with contextlib.suppress(*CONNECTION_ERRORS):
+                    await connection.send(
+                        Handshake(handshake.info_hash, self._shared.peer_id).encode()
+                    )
             # the connection ending, the handshake timing out, or a bad handshake
             except (*CONNECTION_ERRORS, TimeoutError, PeerError) as e:
                 self._log.debug("incoming connection failed: %r", e)

@@ -387,10 +387,12 @@ class Swarm(Stateful[SwarmState, SwarmEvent]):
         """Handle a message from a peer. A piece this completes goes on the queue to be checked."""
         match msg:
             case Choke():
+                self.peer_picker.choke_message(peer, anyio.current_time())
                 self.picker.release_blocks(peer)
                 for other in self.peers.values():
                     self._fill(other)
             case Unchoke():
+                self.peer_picker.choke_message(peer, anyio.current_time())
                 self._fill(peer)
             case Have(index=index):
                 if self.picker.is_wanted(index):

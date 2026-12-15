@@ -131,6 +131,15 @@ class _PeerRecord:
     """Total bytes received by this peer, stored to update rates over time"""
     updated_at: float = 0
     """When :attr:`.receive_rate` was last worked out"""
+    chokes: float = 0
+    """
+    Chokes it sent us lately that didn't answer a change in our interest, each counting half
+    as much every :attr:`.SwarmConfig.choke_half_life`, see :meth:`.update_chokes`
+    """
+    choke_at: float = 0
+    """When it last sent one of those chokes"""
+    unchoked_at: float = 0
+    """When it last unchoked us"""
     tiebreak: float = field(default_factory=random.random)
     """Orders peers that are otherwise as good at random, so a peer can't choose to go first"""
     local: bool = field(init=False)
@@ -179,6 +188,25 @@ class _PeerRecord:
             self.receive_rate = keep * self.receive_rate + (1 - keep) * recent
             self.total_received = received
             self.updated_at = now
+
+    def update_chokes(
+        self, choked: bool, interest_changed_at: float, now: float, half_life: float
+    ) -> None:
+        """
+        Count a choke or an unchoke it just sent, with the chokes counted before counting
+        half as much for every ``half_life`` since the last.
+        Only a choke counts, and only if our interest hasn't changed since it last unchoked us:
+        a working client, like libtorrent, chokes and unchokes us straight away
+        when we say whether we're interested.
+        """
+        if not choked:
+            self.unchoked_at = now
+            return
+        if interest_changed_at > self.unchoked_at:
+            return
+        keep = 0.5 ** ((now - self.choke_at) / half_life)
+        self.chokes = keep * self.chokes + 1
+        self.choke_at = now
 
     def trust(self, n: int = 1) -> None:
         """Increment trust, up to :data:`.MAX_TRUST`"""
@@ -409,11 +437,14 @@ class PeerPicker(CallbackMixin[Never, PeerPickerEvent]):
         A connection ended, whether it was made or not, so the peer waits before it's tried
         again, and is given up on if it's failed too many times. A peer we can only know
         from connecting to us is forgotten, and one that sent a malformed message,
-        which no working client does, is banned.
+        which no working client does, is banned. An address that turned out to be our own
+        is given up on at once.
 
-        A peer on parole loses a point of trust when a connection it made with us ends by its
-        own doing, see :attr:`.CloseReason.peer_caused`, since that throws away the piece
-        it was fetching alone before we can tell whether it's good,
+        A peer loses trust, like for a piece that failed, when its connection closed because
+        it sent too much we didn't ask for, or too many requests, and is banned once its trust
+        runs out. Otherwise, a peer on parole loses a point of trust when a connection it made
+        with us ends by its own doing, see :attr:`.CloseReason.peer_caused`, since that throws
+        away the piece it was fetching alone before we can tell whether it's good,
         see :meth:`.PiecePicker.disconnected`.
         """
         if (record := self._get_record(peer.addr)) is None:
@@ -422,24 +453,31 @@ class PeerPicker(CallbackMixin[Never, PeerPickerEvent]):
             # it comes back from every torrent's shared bans to banned(), which forgets it
             self._call(Event.BAN, peer.addr, BanReason.MALFORMED_MESSAGE)
             return
-        if not record.sources.connectable:
-            self._forget(record)
-            return
-        if (
+        if peer.close_reason in (CloseReason.WASTED_DATA, CloseReason.TOO_MANY_REQUESTS):
+            cost = 2
+        elif (
             record.on_parole
             and peer.connected_at is not None
             and peer.close_reason is not None
             and peer.close_reason.peer_caused
-            and record.distrust(1)
         ):
-            self._call(Event.BAN, peer.addr, BanReason.BAD_DATA)
+            cost = 1
+        else:
+            cost = 0
+        if cost and record.distrust(cost):
+            self._call(Event.BAN, peer.addr, BanReason.UNTRUSTED)
+            return
+        if not record.sources.connectable:
+            self._forget(record)
             return
         if peer.connected_at is None:
             # if it's in more than one of a hybrid's swarms, it might not be in the one we tried
             record.info_hashes.append(record.info_hashes.pop(0))
-        if peer.close_reason is not None and peer.close_reason.failed:
-            record.failures += 1
         swarm = self.config.swarm
+        if peer.close_reason is CloseReason.OURSELVES:
+            record.failures = swarm.max_failures
+        elif peer.close_reason is not None and peer.close_reason.failed:
+            record.failures += 1
         wait = swarm.backoff * 2**record.failures if record.failures else swarm.retry
         record.retry_after = anyio.current_time() + wait
         self._ranked.resort(record)
@@ -463,6 +501,21 @@ class PeerPicker(CallbackMixin[Never, PeerPickerEvent]):
             record.received_at = peer.received_at
             record.update_received(peer.received, now, swarm.turnover_rate_half_life)
             self._ranked.resort(record)
+
+    def choke_message(self, peer: Peer, now: float) -> None:
+        """
+        A peer sent us a choke or an unchoke. One that chokes us much faster than BEP 3's
+        choking, which changes who it chokes once every 10 seconds, is banned:
+        more than :attr:`.SwarmConfig.max_chokes` in quick succession, not counting
+        chokes that answer a change in our interest, see :meth:`._PeerRecord.update_chokes`.
+        """
+        if (record := self._get_record(peer.addr)) is None:
+            return
+        record.update_chokes(
+            peer.choked, peer.interest_changed_at, now, self.config.swarm.choke_half_life
+        )
+        if record.chokes > self.config.swarm.max_chokes:
+            self._call(Event.BAN, peer.addr, BanReason.FIBRILLATING)
 
     def peers_to_drop(self, peers: Collection[Peer], n: int) -> list[Peer]:
         """
