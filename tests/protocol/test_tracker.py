@@ -258,6 +258,8 @@ async def test_http_redirect_checked(moved_to, names):
         ("http://127.0.0.1/announce%2F..%2Fadmin", False),
         ("http://224.0.0.1/announce", False),
         ("udp://224.0.0.1:6969/announce", False),
+        ("http://169.254.169.254/latest/meta-data/", False),
+        ("http://169.254.169.254/announce", False),
     ],
 )
 @tracker_names
