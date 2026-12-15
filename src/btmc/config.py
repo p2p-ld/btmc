@@ -281,6 +281,12 @@ class PeerConfig:
     Kept apart from :attr:`.connections`, so connections that never send a handshake
     can't take places from peers that do.
     """
+    max_handshaking_per_ip: int = 2
+    """
+    Incoming connections waiting for their handshake from each IP address. More are closed
+    as soon as they're accepted, so one address can't hold every place in
+    :attr:`.max_handshaking` and keep out peers that do send handshakes.
+    """
 
     def __post_init__(self) -> None:
         if isinstance(self.connections, dict):

@@ -217,6 +217,31 @@ async def test_stopping_closes_connections_waiting_for_a_handshake(client):
 
 
 @pytest.mark.parametrize(
+    "config",
+    [{"client": LISTEN, "peers": PeerConfig(max_handshaking_per_ip=1)}],
+    indirect=True,
+)
+@pytest.mark.limits
+async def test_handshaking_per_ip(client):
+    """
+    An address only gets so many connections waiting for their handshake, and more are
+    closed at once, so connections that never send one can't keep out peers that do.
+    Once one is gone, the address can connect again.
+    """
+    async with await anyio.connect_tcp("127.0.0.1", client.port) as silent:
+        async with await anyio.connect_tcp("127.0.0.1", client.port) as extra:
+            with anyio.fail_after(1), pytest.raises(anyio.EndOfStream):
+                await extra.receive()
+        with anyio.move_on_after(0.1) as waiting:
+            await silent.receive()
+        assert waiting.cancelled_caught
+    async with await anyio.connect_tcp("127.0.0.1", client.port) as again:
+        with anyio.move_on_after(0.1) as waiting:
+            await again.receive()
+        assert waiting.cancelled_caught
+
+
+@pytest.mark.parametrize(
     "config", [{"torrents": TorrentConfig(max_buffered_bytes=PIECE_LENGTH - 1)}], indirect=True
 )
 @pytest.mark.limits
